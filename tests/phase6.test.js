@@ -57,6 +57,18 @@ test("buildSeedDataset covers all 11 required Phase 6 seed scenarios with consis
       assert.ok(order.review && order.review.rating >= 1 && order.review.rating <= 5);
     }
   }
+
+  // Verify inventory consistency: batch.totalKg - batch.availableKg === sum of confirmed/dispatched/delivered order quantities
+  for (const batch of ds.batches) {
+    const orderedKg = ds.orders
+      .filter((o) => o.batchTitle === batch.title)
+      .reduce((sum, o) => sum + o.quantityKg, 0);
+    assert.equal(
+      batch.totalKg - batch.availableKg,
+      orderedKg,
+      `Inventory mismatch for batch "${batch.title}"`
+    );
+  }
 });
 
 test("[MOCKED IN-MEMORY DB] seedDatabase validates Mongoose models, preserves existing users, and is idempotent across repeated runs", async () => {

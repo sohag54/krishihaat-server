@@ -63,7 +63,7 @@ export function buildSeedDataset({
       emailVerified: true,
     },
     {
-      name: "jamal Hossain",
+      name: "Jamal Hossain",
       email: "operator.pending@krishihaat.demo",
       role: "operator",
       isVerified: false,
