@@ -2,6 +2,8 @@ import express from "express";
 import cors from "cors";
 import { getDBState } from "./config/db.js";
 import { errorHandler, notFoundHandler } from "./middlewares/errorHandler.js";
+import cropRoutes from "./modules/crop/crop.route.js";
+import batchRoutes from "./modules/batch/batch.route.js";
 
 const app = express();
 
@@ -37,6 +39,10 @@ app.get("/api/health", (_req, res) => {
     timestamp: new Date().toISOString(),
   });
 });
+
+// Phase 2 public & crop routes
+app.use("/api/crops", cropRoutes);
+app.use("/api/batches", batchRoutes);
 
 // 404 & Global Error Handling
 app.use(notFoundHandler);
