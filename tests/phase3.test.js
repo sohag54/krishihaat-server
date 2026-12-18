@@ -291,8 +291,9 @@ test("[MOCKED DB] Payment lifecycle: duplicate success, fail/cancel->success pro
       },
     }
   );
-  assert.ok(failAfterSuccess.includes("/payment/fail"));
+  assert.ok(failAfterSuccess.includes("/payment/success"));
   assert.equal(upsertCalledAfterPaid, false);
+  assert.equal(s2.order.status, "confirmed");
   assert.equal(s2.order.paymentStatus, "paid");
 
   // 5. Concurrent last-stock purchase (availableKg: 0) -> cancelled / refund_pending with VALID payment preserved
@@ -330,4 +331,255 @@ test("[MOCKED DB] Payment lifecycle: duplicate success, fail/cancel->success pro
   );
   assert.equal(s4.availableKg, 15, "Stock decrement must be rolled back");
   assert.equal(s4.payment, null, "Payment must not be inserted on rollback");
+});
+
+test("[MOCKED DB] createPreOrder marks order failed on SSLCommerz init failure and retry generates a new tranId", async () => {
+  let failedOrderId = null;
+  const createdOrders = [];
+
+  await assert.rejects(
+    () =>
+      createPreOrder(
+        {
+          batchId: String(SAMPLE_BATCH._id),
+          quantityKg: 5,
+          buyerPhone: "01711111111",
+          deliveryDistrict: "Dhaka",
+          deliveryAddress: "Dhanmondi",
+        },
+        BUYER_USER,
+        {
+          findBatchById: async () => SAMPLE_BATCH,
+          createOrderRecord: async (doc) => {
+            const saved = { _id: new mongoose.Types.ObjectId(), ...doc };
+            createdOrders.push(saved);
+            return saved;
+          },
+          markOrderInitFailed: async (id) => {
+            failedOrderId = id;
+          },
+          initPayment: async () => {
+            const err = new Error("Gateway timeout");
+            err.statusCode = 502;
+            err.code = "PAYMENT_INIT_FAILED";
+            throw err;
+          },
+        }
+      ),
+    (err) => err.code === "PAYMENT_INIT_FAILED"
+  );
+
+  assert.equal(String(failedOrderId), String(createdOrders[0]._id));
+
+  // Retry creates a fresh order with a distinct tranId
+  const retryRes = await createPreOrder(
+    {
+      batchId: String(SAMPLE_BATCH._id),
+      quantityKg: 5,
+      buyerPhone: "01711111111",
+      deliveryDistrict: "Dhaka",
+      deliveryAddress: "Dhanmondi",
+    },
+    BUYER_USER,
+    {
+      findBatchById: async () => SAMPLE_BATCH,
+      createOrderRecord: async (doc) => {
+        const saved = { _id: new mongoose.Types.ObjectId(), ...doc };
+        createdOrders.push(saved);
+        return saved;
+      },
+      initPayment: async () => "https://sandbox.sslcommerz.com/gw/retry",
+    }
+  );
+
+  assert.equal(createdOrders.length, 2);
+  assert.notEqual(createdOrders[0].tranId, createdOrders[1].tranId);
+  assert.equal(retryRes.gatewayUrl, "https://sandbox.sslcommerz.com/gw/retry");
+});
+
+test("[MOCKED GATEWAY] handlePaymentFailureOrCancel rejects forged, malformed, unknown, and VALID-gateway callbacks", async () => {
+  const pendingOrder = {
+    _id: new mongoose.Types.ObjectId(),
+    batchId: SAMPLE_BATCH._id,
+    tranId: "KH-FAIL-1",
+    totalAmount: 680,
+    status: "pending",
+    paymentStatus: "unpaid",
+    buyerEmail: "buyer@example.com",
+    operatorEmail: "farmer@example.com",
+    cropName: "Himsagar Mango",
+  };
+
+  let mutatedOrder = false;
+  let mutatedPayment = false;
+
+  // 1. Malformed (missing tran_id) & unknown tran_id -> no DB mutation
+  const malformed = await handlePaymentFailureOrCancel({}, "FAILED", {
+    findOrderByTranId: async () => null,
+    markOrderFailed: async () => {
+      mutatedOrder = true;
+    },
+  });
+  assert.ok(malformed.endsWith("/payment/fail"));
+  assert.equal(mutatedOrder, false);
+
+  // 2. Forged browser POST where gateway reports no_of_trans_found: 0 -> no DB mutation
+  const forged = await handlePaymentFailureOrCancel({ tran_id: "KH-FAIL-1" }, "FAILED", {
+    findOrderByTranId: async () => pendingOrder,
+    queryGatewayByTranId: async () => ({ APIConnect: "DONE", no_of_trans_found: 0, element: [] }),
+    markOrderFailed: async () => {
+      mutatedOrder = true;
+      return pendingOrder;
+    },
+    upsertNonValidPayment: async () => {
+      mutatedPayment = true;
+    },
+  });
+  assert.ok(forged.includes("/payment/fail"));
+  assert.equal(mutatedOrder, false);
+  assert.equal(mutatedPayment, false);
+
+  // 3. Gateway reports VALID transaction -> never mark failed, redirect to success
+  const validOnGateway = await handlePaymentFailureOrCancel({ tran_id: "KH-FAIL-1" }, "CANCELLED", {
+    findOrderByTranId: async () => pendingOrder,
+    queryGatewayByTranId: async () => ({
+      element: [{ status: "VALID", tran_id: "KH-FAIL-1", amount: "680", currency_type: "BDT" }],
+    }),
+    markOrderFailed: async () => {
+      mutatedOrder = true;
+      return pendingOrder;
+    },
+  });
+  assert.ok(validOnGateway.includes("/payment/success"));
+  assert.equal(mutatedOrder, false);
+
+  // 4. Authoritatively confirmed FAILED by gateway -> marks failed & logs FAILED; repeat is safe
+  let failWrites = 0;
+  const confirmedFail = await handlePaymentFailureOrCancel({ tran_id: "KH-FAIL-1" }, "FAILED", {
+    findOrderByTranId: async () => pendingOrder,
+    queryGatewayByTranId: async () => ({
+      element: [{ status: "FAILED", tran_id: "KH-FAIL-1", amount: "680", currency_type: "BDT" }],
+    }),
+    markOrderFailed: async () => {
+      failWrites += 1;
+      return { ...pendingOrder, status: "failed" };
+    },
+    upsertNonValidPayment: async () => {
+      mutatedPayment = true;
+    },
+  });
+  assert.ok(confirmedFail.includes("/payment/fail"));
+  assert.equal(failWrites, 1);
+  assert.equal(mutatedPayment, true);
+});
+
+test("[MOCKED ATOMIC CONCURRENCY] Two distinct orders competing for exact last stock via Promise.all", async () => {
+  // Note: Simulates atomic conditional stock decrement & transaction serialization;
+  // does not prove real MongoDB replica-set transaction behavior.
+  const batchId = SAMPLE_BATCH._id;
+  let batchAvailableKg = 5;
+
+  const orders = new Map([
+    [
+      "KH-RACE-A",
+      {
+        _id: new mongoose.Types.ObjectId(),
+        batchId,
+        tranId: "KH-RACE-A",
+        totalAmount: 680,
+        quantityKg: 5,
+        buyerEmail: "buyerA@example.com",
+        operatorEmail: "farmer@example.com",
+        cropName: "Himsagar Mango",
+        status: "pending",
+        paymentStatus: "unpaid",
+      },
+    ],
+    [
+      "KH-RACE-B",
+      {
+        _id: new mongoose.Types.ObjectId(),
+        batchId,
+        tranId: "KH-RACE-B",
+        totalAmount: 680,
+        quantityKg: 5,
+        buyerEmail: "buyerB@example.com",
+        operatorEmail: "farmer@example.com",
+        cropName: "Himsagar Mango",
+        status: "pending",
+        paymentStatus: "unpaid",
+      },
+    ],
+  ]);
+  const payments = new Map();
+
+  // Serialize transactions to mirror MongoDB document write-lock behavior while yielding asynchronously
+  let lock = Promise.resolve();
+  const runSerializedTx = (fn) => {
+    const run = lock.then(() => fn({}));
+    lock = run.catch(() => {});
+    return run;
+  };
+
+  const sharedDeps = (tranId) => ({
+    findOrderByTranId: async () => orders.get(tranId),
+    validateTransaction: async (valId) => ({
+      status: "VALID",
+      tran_id: tranId,
+      currency: "BDT",
+      amount: "680",
+      val_id: valId,
+      card_type: "bKash",
+    }),
+    runInTransaction: runSerializedTx,
+    txOps: {
+      readOrder: async (tId) => orders.get(tId),
+      readPayment: async (tId) => payments.get(tId) || null,
+      decrementStock: async (_bId, qty) => {
+        await Promise.resolve(); // Force async yield between concurrent handlers
+        if (batchAvailableKg >= qty) {
+          batchAvailableKg -= qty;
+          return { _id: batchId, availableKg: batchAvailableKg };
+        }
+        return null;
+      },
+      transitionOrder: async (_oId, tId, nextStatus, nextPaymentStatus) => {
+        const o = orders.get(tId);
+        if (!o || !["pending", "failed"].includes(o.status) || o.paymentStatus !== "unpaid") {
+          return null;
+        }
+        o.status = nextStatus;
+        o.paymentStatus = nextPaymentStatus;
+        return o;
+      },
+      upsertValidPayment: async (tId, doc) => {
+        payments.set(tId, doc);
+        return doc;
+      },
+    },
+  });
+
+  const [redirectA, redirectB] = await Promise.all([
+    handlePaymentSuccess({ tran_id: "KH-RACE-A", val_id: "VAL-A" }, sharedDeps("KH-RACE-A")),
+    handlePaymentSuccess({ tran_id: "KH-RACE-B", val_id: "VAL-B" }, sharedDeps("KH-RACE-B")),
+  ]);
+
+  assert.equal(batchAvailableKg, 0, "Stock must be 0 and never negative");
+  const allOrders = [orders.get("KH-RACE-A"), orders.get("KH-RACE-B")];
+  const confirmed = allOrders.filter((o) => o.status === "confirmed" && o.paymentStatus === "paid");
+  const refunded = allOrders.filter(
+    (o) => o.status === "cancelled" && o.paymentStatus === "refund_pending"
+  );
+  assert.equal(confirmed.length, 1);
+  assert.equal(refunded.length, 1);
+  assert.equal(payments.get("KH-RACE-A")?.status, "VALID");
+  assert.equal(payments.get("KH-RACE-B")?.status, "VALID");
+  assert.notEqual(redirectA.includes("refundPending=true"), redirectB.includes("refundPending=true"));
+
+  // Duplicate concurrent callbacks for the winning order must not decrement stock again
+  await Promise.all([
+    handlePaymentSuccess({ tran_id: "KH-RACE-A", val_id: "VAL-A" }, sharedDeps("KH-RACE-A")),
+    handlePaymentSuccess({ tran_id: "KH-RACE-A", val_id: "VAL-A" }, sharedDeps("KH-RACE-A")),
+  ]);
+  assert.equal(batchAvailableKg, 0);
 });

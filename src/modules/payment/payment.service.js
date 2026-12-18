@@ -19,6 +19,9 @@ function getSslCommerzUrls() {
     validationUrl: isLive
       ? "https://securepay.sslcommerz.com/validator/api/validationserverAPI.php"
       : "https://sandbox.sslcommerz.com/validator/api/validationserverAPI.php",
+    tranQueryUrl: isLive
+      ? "https://securepay.sslcommerz.com/validator/api/merchantTransIDvalidationAPI.php"
+      : "https://sandbox.sslcommerz.com/validator/api/merchantTransIDvalidationAPI.php",
   };
 }
 
@@ -93,7 +96,7 @@ export async function initSslCommerzPayment(
 }
 
 /**
- * Calls SSLCommerz Validation API using val_id.
+ * Calls SSLCommerz Validation API using val_id (for VALID/VALIDATED transactions).
  */
 export async function validateSslCommerzTransaction(
   valId,
@@ -106,6 +109,27 @@ export async function validateSslCommerzTransaction(
   const { storeId, storePasswd } = getSslCredentials();
   const { validationUrl } = getSslCommerzUrls();
   const url = `${validationUrl}?val_id=${encodeURIComponent(String(valId).trim())}&store_id=${encodeURIComponent(storeId)}&store_passwd=${encodeURIComponent(storePasswd)}&format=json`;
+
+  const response = await fetchImpl(url, { method: "GET" });
+  if (!response.ok) return null;
+  return response.json();
+}
+
+/**
+ * Calls SSLCommerz Merchant Transaction ID Validation API (`tran_id` query)
+ * to verify fail/cancel callbacks server-to-server rather than trusting browser POST fields.
+ */
+export async function querySslCommerzByTranId(
+  tranId,
+  { fetchImpl = fetch } = {}
+) {
+  if (!tranId || !String(tranId).trim()) {
+    return null;
+  }
+
+  const { storeId, storePasswd } = getSslCredentials();
+  const { tranQueryUrl } = getSslCommerzUrls();
+  const url = `${tranQueryUrl}?tran_id=${encodeURIComponent(String(tranId).trim())}&store_id=${encodeURIComponent(storeId)}&store_passwd=${encodeURIComponent(storePasswd)}&format=json`;
 
   const response = await fetchImpl(url, { method: "GET" });
   if (!response.ok) return null;
@@ -276,13 +300,22 @@ export async function handlePaymentSuccess(
 
 /**
  * Shared handler for SSLCommerz fail / cancel callbacks.
- * Conditionally updates ONLY pending/unpaid orders and non-VALID payment records.
+ *
+ * Security & Trusted Fields:
+ * - Never trusts browser-submitted POST fields (`status`, `amount`, `tran_id`) alone.
+ * - Queries SSLCommerz's server-to-server Transaction Query API (`merchantTransIDvalidationAPI.php`)
+ *   with `tran_id` + server store credentials.
+ * - Only mutates the DB when SSLCommerz authoritatively reports `FAILED` or `CANCELLED`
+ *   (or `EXPIRED`/`UNATTEMPTED`) for that `tran_id` and `amount` (`BDT`), and never when
+ *   SSLCommerz reports `VALID`/`VALIDATED` or `no_of_trans_found: 0` (forged/unknown).
+ * - Conditionally updates ONLY `pending`/`unpaid` orders and non-VALID payment records.
  */
 export async function handlePaymentFailureOrCancel(
   callbackBody,
   outcomeStatus,
   {
     findOrderByTranId = (tranId) => Order.findOne({ tranId }).lean(),
+    queryGatewayByTranId = (tranId) => querySslCommerzByTranId(tranId),
     markOrderFailed = (tranId) =>
       Order.findOneAndUpdate(
         { tranId, status: "pending", paymentStatus: "unpaid" },
@@ -313,7 +346,52 @@ export async function handlePaymentFailureOrCancel(
     return `${clientUrl}/payment/${routeSegment}?tranId=${encodeURIComponent(tranId)}`;
   }
 
-  // Only transition pending/unpaid orders; never overwrite paid/confirmed/refund_pending
+  // Never overwrite already-paid or refund-pending orders
+  if (order.paymentStatus === "paid" || order.paymentStatus === "refund_pending") {
+    return `${clientUrl}/payment/success?tranId=${encodeURIComponent(tranId)}`;
+  }
+
+  // Server-to-server verification via SSLCommerz Transaction Query API
+  let gatewayData = null;
+  try {
+    gatewayData = await queryGatewayByTranId(tranId);
+  } catch {
+    gatewayData = null;
+  }
+
+  const elements = Array.isArray(gatewayData?.element) ? gatewayData.element : [];
+  const matchingElements = elements.filter(
+    (el) =>
+      el?.tran_id === order.tranId &&
+      Number.isFinite(Number(el?.amount)) &&
+      Number(el.amount) === order.totalAmount &&
+      (!el?.currency_type || el.currency_type === "BDT")
+  );
+
+  // If gateway reports a VALID transaction, never mark failed/cancelled
+  const hasValidGatewayTx = matchingElements.some(
+    (el) => el?.status === "VALID" || el?.status === "VALIDATED"
+  );
+  if (hasValidGatewayTx) {
+    return `${clientUrl}/payment/success?tranId=${encodeURIComponent(tranId)}`;
+  }
+
+  // Only mutate DB when SSLCommerz authoritatively confirms a non-valid terminal state
+  const allowedGatewayFailureStatuses = new Set([
+    "FAILED",
+    "CANCELLED",
+    "EXPIRED",
+    "UNATTEMPTED",
+  ]);
+  const confirmedFailure = matchingElements.find((el) =>
+    allowedGatewayFailureStatuses.has(String(el?.status || "").toUpperCase())
+  );
+
+  if (!confirmedFailure) {
+    // Forged, malformed, or unverified callback — do NOT mutate order or payment
+    return `${clientUrl}/payment/${routeSegment}?batchId=${order.batchId}&tranId=${encodeURIComponent(tranId)}`;
+  }
+
   const updatedOrder = await markOrderFailed(tranId);
   if (updatedOrder) {
     try {
@@ -325,13 +403,12 @@ export async function handlePaymentFailureOrCancel(
         amount: order.totalAmount,
         currency: "BDT",
         status: outcomeStatus,
-        cardType: String(callbackBody?.card_type || ""),
+        cardType: String(confirmedFailure.card_type || callbackBody?.card_type || ""),
         buyerEmail: order.buyerEmail,
         operatorEmail: order.operatorEmail,
         cropName: order.cropName,
       });
     } catch (error) {
-      // If a VALID record already exists, unique tranId triggers E11000 — safely ignore
       if (error?.code !== 11000) {
         throw error;
       }

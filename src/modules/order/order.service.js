@@ -37,6 +37,8 @@ export async function createPreOrder(
   {
     findBatchById = (id) => Batch.findById(id).lean(),
     createOrderRecord = (doc) => Order.create(doc),
+    markOrderInitFailed = (orderId) =>
+      Order.findByIdAndUpdate(orderId, { $set: { status: "failed" } }),
     initPayment = (order) => initSslCommerzPayment(order),
     now = () => Date.now(),
   } = {}
@@ -138,7 +140,14 @@ export async function createPreOrder(
     tranId,
   });
 
-  const gatewayUrl = await initPayment(orderDoc);
+  let gatewayUrl;
+  try {
+    gatewayUrl = await initPayment(orderDoc);
+  } catch (initError) {
+    // Preserve auditability without leaving an unexplained pending order
+    await markOrderInitFailed(orderDoc._id);
+    throw initError;
+  }
 
   return {
     orderId: String(orderDoc._id),
