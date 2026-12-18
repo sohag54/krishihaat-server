@@ -60,16 +60,20 @@ export function getBatchSort(sort) {
 }
 
 /**
- * Aggregates average farm ratings and review counts from delivered orders.
+ * Aggregates average farm ratings and review counts from eligible DELIVERED orders only.
  */
-async function getFarmRatingsByOperator(operatorEmails) {
+export async function getFarmRatingsByOperator(
+  operatorEmails,
+  aggregateOrders = (pipeline) => Order.aggregate(pipeline)
+) {
   if (!operatorEmails.length) return new Map();
 
-  const rows = await Order.aggregate([
+  const rows = await aggregateOrders([
     {
       $match: {
         operatorEmail: { $in: operatorEmails },
-        "review.rating": { $gte: 1 },
+        status: "delivered",
+        "review.rating": { $gte: 1, $lte: 5 },
       },
     },
     {
@@ -94,23 +98,28 @@ async function getFarmRatingsByOperator(operatorEmails) {
 /**
  * Lists paginated, filtered, sorted open batches (Challenges 1 & 3).
  */
-export async function listBatches(params = {}) {
+export async function listBatches(
+  params = {},
+  {
+    findBatches = (query, sortBy, skip, limit) =>
+      Batch.find(query).sort(sortBy).skip(skip).limit(limit).lean(),
+    countBatches = (query) => Batch.countDocuments(query),
+    getRatings = (emails) => getFarmRatingsByOperator(emails),
+  } = {}
+) {
   const page = Math.max(1, Number(params.page) || 1);
   const limit = Math.min(50, Math.max(1, Number(params.limit) || 9));
   const query = buildBatchQuery(params);
   const sortBy = getBatchSort(params.sort);
+  const skip = (page - 1) * limit;
 
   const [rawBatches, total] = await Promise.all([
-    Batch.find(query)
-      .sort(sortBy)
-      .skip((page - 1) * limit)
-      .limit(limit)
-      .lean(),
-    Batch.countDocuments(query),
+    findBatches(query, sortBy, skip, limit),
+    countBatches(query),
   ]);
 
   const operatorEmails = [...new Set(rawBatches.map((b) => b.operatorEmail).filter(Boolean))];
-  const ratingsMap = await getFarmRatingsByOperator(operatorEmails);
+  const ratingsMap = await getRatings(operatorEmails);
 
   const batches = rawBatches.map((batch) => {
     const ratingInfo = ratingsMap.get(batch.operatorEmail) || {
@@ -133,28 +142,37 @@ export async function listBatches(params = {}) {
 }
 
 /**
- * Fetches a single batch by ID along with farm rating summary & recent reviews.
+ * Fetches a single batch by ID along with eligible delivered farm rating summary & recent reviews.
  */
-export async function getBatchById(id) {
+export async function getBatchById(
+  id,
+  {
+    findBatch = (batchId) => Batch.findById(batchId).lean(),
+    getRatings = (emails) => getFarmRatingsByOperator(emails),
+    findEligibleReviews = (batchObjectId) =>
+      Order.find({
+        batchId: batchObjectId,
+        status: "delivered",
+        "review.rating": { $gte: 1, $lte: 5 },
+      })
+        .select("buyerName review createdAt")
+        .sort({ "review.createdAt": -1 })
+        .limit(5)
+        .lean(),
+  } = {}
+) {
   if (!mongoose.Types.ObjectId.isValid(id)) {
     throw createHttpError(400, "Invalid batch ID.", "INVALID_ID");
   }
 
-  const batch = await Batch.findById(id).lean();
+  const batch = await findBatch(id);
   if (!batch) {
     throw createHttpError(404, "Harvest batch not found.", "NOT_FOUND");
   }
 
   const [ratingsMap, recentReviews] = await Promise.all([
-    getFarmRatingsByOperator([batch.operatorEmail]),
-    Order.find({
-      batchId: batch._id,
-      "review.rating": { $gte: 1 },
-    })
-      .select("buyerName review createdAt")
-      .sort({ "review.createdAt": -1 })
-      .limit(5)
-      .lean(),
+    getRatings([batch.operatorEmail]),
+    findEligibleReviews(batch._id),
   ]);
 
   const ratingInfo = ratingsMap.get(batch.operatorEmail) || {
