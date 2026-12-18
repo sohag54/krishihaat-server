@@ -14,9 +14,12 @@ import aiRoutes from "./modules/ai/ai.route.js";
 const app = express();
 
 const allowedOrigins = [
-  process.env.CLIENT_URL,
+  ...(process.env.CLIENT_URL ? process.env.CLIENT_URL.split(",") : []),
+  ...(process.env.CLIENT_URLS ? process.env.CLIENT_URLS.split(",") : []),
   "http://localhost:3000",
-].filter(Boolean);
+]
+  .map((o) => o.trim().replace(/\/$/, ""))
+  .filter(Boolean);
 
 app.use(
   cors({
