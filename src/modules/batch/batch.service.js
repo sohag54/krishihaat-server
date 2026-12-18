@@ -424,13 +424,19 @@ export async function deleteOperatorBatch(
   operatorEmail,
   {
     findBatch = (batchId) => Batch.findById(batchId).lean(),
-    hasConfirmedOrders = (batchId) =>
-      Order.exists({
-        batchId,
-        status: { $in: ["confirmed", "dispatched", "delivered"] },
-      }),
-    deleteOpenBatch = (batchId, email) =>
-      Batch.findOneAndDelete({ _id: batchId, operatorEmail: email, status: "open" }).lean(),
+    runInTransaction = async (fn) => {
+      const session = await mongoose.startSession();
+      try {
+        let out;
+        await session.withTransaction(async () => {
+          out = await fn(session);
+        });
+        return out;
+      } finally {
+        await session.endSession();
+      }
+    },
+    txOps = null,
   } = {}
 ) {
   if (!mongoose.Types.ObjectId.isValid(id)) {
@@ -449,20 +455,43 @@ export async function deleteOperatorBatch(
     throw createHttpError(400, "Only open batches can be deleted.", "BATCH_NOT_OPEN");
   }
 
-  const locked = await hasConfirmedOrders(batch._id);
-  if (locked) {
-    throw createHttpError(
-      400,
-      "Cannot delete a batch that has confirmed, dispatched, or delivered orders.",
-      "BATCH_HAS_ORDERS"
-    );
-  }
+  const ops = txOps || {
+    deleteOpenBatch: (batchId, opEmail, session) =>
+      Batch.findOneAndDelete(
+        { _id: batchId, operatorEmail: opEmail, status: "open" },
+        { session }
+      ).lean(),
+    hasConfirmedOrders: (batchId, session) =>
+      Order.exists({
+        batchId,
+        status: { $in: ["confirmed", "dispatched", "delivered"] },
+      }).session(session),
+  };
 
-  const deleted = await deleteOpenBatch(batch._id, email);
-  if (!deleted) {
-    throw createHttpError(409, "Batch could not be deleted; status may have changed.", "CONFLICT");
-  }
-  return deleted;
+  return runInTransaction(async (session) => {
+    // Write-lock / delete the Batch document FIRST inside the transaction so any
+    // concurrent handlePaymentSuccess or transitionBatchStatus serializes on the
+    // same Batch document via MongoDB WiredTiger WriteConflict.
+    const deleted = await ops.deleteOpenBatch(batch._id, email, session);
+    if (!deleted) {
+      throw createHttpError(
+        409,
+        "Batch could not be deleted; status or existence changed concurrently.",
+        "CONFLICT"
+      );
+    }
+
+    const locked = await ops.hasConfirmedOrders(batch._id, session);
+    if (locked) {
+      throw createHttpError(
+        400,
+        "Cannot delete a batch that has confirmed, dispatched, or delivered orders.",
+        "BATCH_HAS_ORDERS"
+      );
+    }
+
+    return deleted;
+  });
 }
 
 export async function transitionBatchStatus(
