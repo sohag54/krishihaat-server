@@ -7,6 +7,9 @@ import {
   generateGeminiText,
 } from "../src/modules/ai/ai.service.js";
 import { submitOrderReview } from "../src/modules/order/order.service.js";
+import { createRateLimiter } from "../src/middlewares/rateLimit.middleware.js";
+import { createRoleMiddleware } from "../src/middlewares/auth.middleware.js";
+import aiRouter from "../src/modules/ai/ai.route.js";
 
 test("generateGeminiText fails gracefully on missing API key, 429 quota, upstream 500, and empty output", async () => {
   await assert.rejects(
@@ -187,4 +190,182 @@ test("[MOCKED DB] submitOrderReview enforces rating bounds, ownership, delivered
   );
   assert.equal(saved.review.rating, 5);
   assert.equal(saved.review.comment, "Very sweet and fresh!");
+});
+
+test("[MOCKED DB] Concurrent duplicate submitOrderReview submissions allow only one review", async () => {
+  const orderId = new mongoose.Types.ObjectId().toString();
+  let storedOrder = {
+    _id: orderId,
+    buyerEmail: "buyer@example.com",
+    status: "delivered",
+    review: null,
+  };
+
+  const atomicSetReview = async (_id, email, reviewDoc) => {
+    if (
+      storedOrder.buyerEmail !== email ||
+      storedOrder.status !== "delivered" ||
+      storedOrder.review !== null
+    ) {
+      return null;
+    }
+    storedOrder = { ...storedOrder, review: reviewDoc };
+    return storedOrder;
+  };
+  const findOrderById = async () => storedOrder;
+
+  const [r1, r2] = await Promise.allSettled([
+    submitOrderReview(orderId, { rating: 5, comment: "First" }, "buyer@example.com", {
+      atomicSetReview,
+      findOrderById,
+    }),
+    submitOrderReview(orderId, { rating: 2, comment: "Second" }, "buyer@example.com", {
+      atomicSetReview,
+      findOrderById,
+    }),
+  ]);
+
+  const fulfilled = [r1, r2].filter((r) => r.status === "fulfilled");
+  const rejected = [r1, r2].filter((r) => r.status === "rejected");
+  assert.equal(fulfilled.length, 1);
+  assert.equal(rejected.length, 1);
+  assert.equal(rejected[0].reason.code, "ALREADY_REVIEWED");
+  assert.equal(storedOrder.review.comment, "First");
+});
+
+test("createRateLimiter enforces per-user request limit, Retry-After header, and window reset", () => {
+  let clock = 1000;
+  const limiter = createRateLimiter({
+    windowMs: 60000,
+    maxRequests: 2,
+    now: () => clock,
+  });
+
+  const makeRes = () => {
+    const headers = {};
+    let statusCode = 200;
+    let body = null;
+    return {
+      headers,
+      get statusCode() {
+        return statusCode;
+      },
+      get body() {
+        return body;
+      },
+      setHeader: (k, v) => {
+        headers[k] = v;
+      },
+      status: (code) => {
+        statusCode = code;
+        return {
+          json: (payload) => {
+            body = payload;
+          },
+        };
+      },
+    };
+  };
+
+  let nextCalls = 0;
+  const reqA = { dbUser: { _id: "user-a" } };
+  const reqB = { dbUser: { _id: "user-b" } };
+
+  limiter(reqA, makeRes(), () => {
+    nextCalls += 1;
+  });
+  limiter(reqA, makeRes(), () => {
+    nextCalls += 1;
+  });
+  assert.equal(nextCalls, 2);
+
+  // 3rd request for user-a is blocked with 429
+  const blockedRes = makeRes();
+  limiter(reqA, blockedRes, () => {
+    nextCalls += 1;
+  });
+  assert.equal(nextCalls, 2);
+  assert.equal(blockedRes.statusCode, 429);
+  assert.equal(blockedRes.body.code, "RATE_LIMIT_EXCEEDED");
+  assert.ok(Number(blockedRes.headers["Retry-After"]) >= 1);
+
+  // Different user-b is unaffected
+  limiter(reqB, makeRes(), () => {
+    nextCalls += 1;
+  });
+  assert.equal(nextCalls, 3);
+
+  // Advancing clock past windowMs allows user-a again
+  clock += 61000;
+  limiter(reqA, makeRes(), () => {
+    nextCalls += 1;
+  });
+  assert.equal(nextCalls, 4);
+});
+
+test("[MOCKED DB] AI role middlewares reject non-buyer roles on assistant and unverified operators on batch-description", async () => {
+  const opId = new mongoose.Types.ObjectId().toString();
+  const makeReq = (sub, email) => ({ user: { sub, email } });
+  const makeRes = () => {
+    let statusCode = 200;
+    let body = null;
+    return {
+      get statusCode() {
+        return statusCode;
+      },
+      get body() {
+        return body;
+      },
+      status: (c) => {
+        statusCode = c;
+        return { json: (p) => (body = p) };
+      },
+    };
+  };
+
+  // Non-buyer (operator) rejected by buyer-only middleware
+  const buyerOnly = createRoleMiddleware(
+    { allowedRoles: ["user"] },
+    async () => ({ _id: opId, email: "op@example.com", role: "operator", isVerified: true })
+  );
+  const res1 = makeRes();
+  let next1 = false;
+  await buyerOnly(makeReq(opId, "op@example.com"), res1, () => {
+    next1 = true;
+  });
+  assert.equal(next1, false);
+  assert.equal(res1.statusCode, 403);
+  assert.equal(res1.body.code, "FORBIDDEN");
+
+  // Unverified operator rejected by verifyVerifiedOperator-equivalent middleware
+  const verifiedOpOnly = createRoleMiddleware(
+    { allowedRoles: ["operator"], requireVerifiedOperator: true },
+    async () => ({ _id: opId, email: "op@example.com", role: "operator", isVerified: false })
+  );
+  const res2 = makeRes();
+  let next2 = false;
+  await verifiedOpOnly(makeReq(opId, "op@example.com"), res2, () => {
+    next2 = true;
+  });
+  assert.equal(next2, false);
+  assert.equal(res2.statusCode, 403);
+  assert.equal(res2.body.code, "OPERATOR_NOT_VERIFIED");
+
+  // Verify mounted route stack has rate limiter and auth middlewares on both AI routes
+  const layers = aiRouter.stack.filter((l) => l.route);
+  assert.equal(layers.length, 2);
+  for (const layer of layers) {
+    assert.ok(layer.route.stack.length >= 4);
+  }
+});
+
+test("[MOCKED GEMINI] generateBatchDescription enforces max length on cropName and district", async () => {
+  await assert.rejects(
+    () =>
+      generateBatchDescription({
+        cropName: "A".repeat(101),
+        district: "Rajshahi",
+      }),
+    (err) => err.statusCode === 400 && err.code === "VALIDATION_ERROR"
+  );
 });
