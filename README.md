@@ -1,0 +1,63 @@
+# KrishiHaat — Backend API Server
+
+**KrishiHaat** is a full-stack **Farm-to-Home Harvest Pre-Order Platform** for Bangladesh connecting verified farmer cooperatives (**Operators**) directly with city buyers (**Users**). This repository contains the modular **Express.js (ESM) + Mongoose** backend API.
+
+## Tech Stack
+
+- **Runtime & Framework:** Node.js (ESM), Express `^5.2.1`, CORS `^2.8.6`
+- **Database:** MongoDB Atlas with Mongoose `^9.3.1` (replica-set ACID transactions)
+- **Authentication Bridge:** Short-lived (`15m`, `HS256`) JWTs verified via `jsonwebtoken` (`iss: krishihaat-client`, `aud: krishihaat-api`) with authoritative MongoDB `_id` + `email` + `role` + `isVerified` lookup
+- **Payments:** SSLCommerz Sandbox / Live Gateway (server-to-server validation & query verification)
+- **AI:** Google Gemini (`gemini-2.5-flash` via REST API) with per-user sliding-window rate limiting
+- **Testing:** Node.js built-in test runner (`node --test`)
+
+## Core MongoDB Collections
+
+1. `users` — Shared with BetterAuth (`user`, `operator`, `admin` roles + `isVerified`)
+2. `crops` — Admin-managed master crop catalog
+3. `batches` — Operator harvest batches (`open`, `dispatched`, `delivered`, `cancelled`)
+4. `orders` — Buyer pre-orders with server-calculated totals & embedded `review` subdocuments
+5. `payments` — Unique `tranId` payment audit records (`VALID`, `FAILED`, `CANCELLED`)
+
+## Setup & Local Development
+
+```bash
+npm install
+cp .env.example .env
+npm run dev
+```
+
+### Environment Variables (`.env`)
+
+| Variable | Description |
+| :--- | :--- |
+| `PORT` | Express server port (default `5000`) |
+| `NODE_ENV` | `development` or `production` |
+| `SERVER_URL` | Public/local backend base URL (used for SSLCommerz callbacks) |
+| `CLIENT_URL` | Allowed frontend origin for CORS and payment redirects |
+| `MONGODB_URI` | MongoDB Atlas replica-set connection string |
+| `JWT_SECRET` | Shared HS256 secret matching Next.js client `JWT_SECRET` |
+| `SSLCOMMERZ_STORE_ID` | SSLCommerz store ID |
+| `SSLCOMMERZ_STORE_PASSWD` | SSLCommerz store password |
+| `SSLCOMMERZ_IS_LIVE` | `false` for sandbox, `true` for production |
+| `GEMINI_API_KEY` | Google Gemini API key (server-side only) |
+
+## Scripts
+
+- `npm run dev` — Start development server with `nodemon`
+- `npm start` — Start production server (`node src/server.js`)
+- `npm test` — Run unit, mocked-DB/transaction, and live MongoDB (when `MONGODB_URI` is set) tests
+
+## API Overview
+
+| Prefix | Access | Purpose |
+| :--- | :--- | :--- |
+| `GET /api/health` | Public | Service & database health check |
+| `/api/crops` | Public `GET` / Admin `POST, PATCH, DELETE` | Master crop catalog CRUD |
+| `/api/batches` | Public `GET` / Operator `POST, PATCH, DELETE` | Search/filter/sort/paginated batches, status cascade, batch orders |
+| `/api/operator/stats` | Operator | Operator batch, kg sold, and revenue aggregations |
+| `/api/orders` | Buyer (`user`) | Create pre-order, list own orders, lookup by `tranId`, rate delivered order |
+| `/api/payments` (`/api/payment`) | Buyer `GET /my` / Gateway `POST` | Payment history & atomic SSLCommerz `/success`, `/fail`, `/cancel` callbacks |
+| `/api/users` | Authenticated | `GET /me` and `PATCH /profile` |
+| `/api/admin` | Admin | Platform analytics, user verification, batches, and payments |
+| `/api/ai` | Buyer / Verified Operator | Rate-limited Gemini Harvest Assistant & Batch Description Writer |
