@@ -46,7 +46,17 @@ npm run dev
 
 - `npm run dev` — Start development server with `nodemon`
 - `npm start` — Start production server (`node src/server.js`)
+- `npm run seed` — Run idempotent demo data seed (`src/seed.js`)
 - `npm test` — Run unit, mocked-DB/transaction, and live MongoDB (when `MONGODB_URI` is set) tests
+
+## Demo Seed Data & Test Accounts
+
+Run `npm run seed` with `MONGODB_URI` configured (optionally set `SEED_DEFAULT_PASSWORD` in `.env` to also provision BetterAuth credential logins for demo accounts; never commit real passwords). Re-running `npm run seed` is idempotent and will not duplicate records or overwrite existing user accounts:
+
+- **Admin:** `admin@krishihaat.demo` (or `SEED_ADMIN_EMAIL`)
+- **Verified Operators:** `operator1@krishihaat.demo`, `operator2@krishihaat.demo`
+- **Pending Operator:** `operator.pending@krishihaat.demo` (`isVerified: false`)
+- **Buyers:** `buyer@krishihaat.demo`, `buyer2@krishihaat.demo`
 
 ## API Overview
 
