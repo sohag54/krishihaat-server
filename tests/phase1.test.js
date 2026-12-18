@@ -204,9 +204,14 @@ test("verifyToken accepts valid JWT and role middlewares enforce authoritative D
     email: "buyer@example.com",
   });
 
-  // Authoritative DB lookup returns role='user', ignoring forged JWT claim 'admin'
-  const mockFindUser = async () => ({ email: "buyer@example.com", role: "user", isVerified: false });
-  const adminGuard = createRoleMiddleware({ allowedRoles: ["admin"] }, mockFindUser);
+  // Authoritative DB lookup by _id returns role='user', ignoring forged JWT claim 'admin'
+  const mockFindUserById = async (id) => ({
+    _id: id,
+    email: "buyer@example.com",
+    role: "user",
+    isVerified: false,
+  });
+  const adminGuard = createRoleMiddleware({ allowedRoles: ["admin"] }, mockFindUserById);
   const adminRes = createMockRes();
   await adminGuard(req, adminRes, () => {
     throw new Error("should not allow user as admin");
@@ -216,22 +221,77 @@ test("verifyToken accepts valid JWT and role middlewares enforce authoritative D
   // Verified operator check blocks unverified operator and allows verified operator
   const unverifiedOpGuard = createRoleMiddleware(
     { allowedRoles: ["operator"], requireVerifiedOperator: true },
-    async () => ({ email: "op@example.com", role: "operator", isVerified: false })
+    async (id) => ({ _id: id, email: "op@example.com", role: "operator", isVerified: false })
   );
   const opRes = createMockRes();
-  await unverifiedOpGuard({ user: { email: "op@example.com" } }, opRes, () => {});
+  await unverifiedOpGuard(
+    { user: { sub: "65f000000000000000000002", email: "op@example.com" } },
+    opRes,
+    () => {}
+  );
   assert.equal(opRes.statusCode, 403);
   assert.equal(opRes.body.code, "OPERATOR_NOT_VERIFIED");
 
   const verifiedOpGuard = createRoleMiddleware(
     { allowedRoles: ["operator"], requireVerifiedOperator: true },
-    async () => ({ email: "op@example.com", role: "operator", isVerified: true })
+    async (id) => ({ _id: id, email: "op@example.com", role: "operator", isVerified: true })
   );
   let opNext = false;
-  await verifiedOpGuard({ user: { email: "op@example.com" } }, createMockRes(), () => {
-    opNext = true;
-  });
+  await verifiedOpGuard(
+    { user: { sub: "65f000000000000000000002", email: "op@example.com" } },
+    createMockRes(),
+    () => {
+      opNext = true;
+    }
+  );
   assert.equal(opNext, true);
+});
+
+test("[MOCKED DB] JWT identity binding to _id + email rejects invalid sub, deleted user, email mismatch, and reassignment", async () => {
+  // 1. Invalid sub (non-ObjectId) rejected by verifyToken with 401 INVALID_SUBJECT
+  const badSubToken = jwt.sign(
+    { email: "buyer@example.com" },
+    TEST_SECRET,
+    { algorithm: "HS256", issuer: JWT_ISSUER, audience: JWT_AUDIENCE, subject: "not-an-objectid", expiresIn: "15m" }
+  );
+  const badSubRes = createMockRes();
+  verifyToken({ headers: { authorization: `Bearer ${badSubToken}` } }, badSubRes, () => {
+    throw new Error("should not accept non-ObjectId sub");
+  });
+  assert.equal(badSubRes.statusCode, 401);
+  assert.equal(badSubRes.body.code, "INVALID_SUBJECT");
+
+  // 2. Deleted user (findUserById returns null) -> 403 FORBIDDEN
+  const deletedGuard = createRoleMiddleware({ allowedRoles: ["user"] }, async () => null);
+  const deletedRes = createMockRes();
+  await deletedGuard(
+    { user: { sub: "65f000000000000000000003", email: "deleted@example.com" } },
+    deletedRes,
+    () => {}
+  );
+  assert.equal(deletedRes.statusCode, 403);
+  assert.equal(deletedRes.body.code, "FORBIDDEN");
+
+  // 3. Valid sub + mismatching email (or email reassigned to another account) -> 403 IDENTITY_MISMATCH
+  const mismatchGuard = createRoleMiddleware(
+    { allowedRoles: ["user"] },
+    async (id) => ({
+      _id: id,
+      email: "reassigned@example.com",
+      role: "user",
+      isVerified: false,
+    })
+  );
+  const mismatchRes = createMockRes();
+  await mismatchGuard(
+    { user: { sub: "65f000000000000000000004", email: "original@example.com" } },
+    mismatchRes,
+    () => {
+      throw new Error("should not allow email mismatch");
+    }
+  );
+  assert.equal(mismatchRes.statusCode, 403);
+  assert.equal(mismatchRes.body.code, "IDENTITY_MISMATCH");
 });
 
 test("[MOCKED DB] Role changes in MongoDB after JWT issuance take effect immediately", async () => {
@@ -248,7 +308,7 @@ test("[MOCKED DB] Role changes in MongoDB after JWT issuance take effect immedia
   let dbRole = "admin";
   const adminGuard = createRoleMiddleware(
     { allowedRoles: ["admin"] },
-    async () => ({ email: "dynamic@example.com", role: dbRole, isVerified: false })
+    async (id) => ({ _id: id, email: "dynamic@example.com", role: dbRole, isVerified: false })
   );
 
   let allowed = false;

@@ -1,4 +1,5 @@
 import jwt from "jsonwebtoken";
+import mongoose from "mongoose";
 import User from "../modules/user/user.model.js";
 
 export const JWT_ISSUER = "krishihaat-client";
@@ -14,7 +15,8 @@ function getJwtSecret() {
 }
 
 /**
- * Verifies the Bearer JWT (signature, expiry, issuer, audience, HS256).
+ * Verifies the Bearer JWT (signature, expiry, issuer, audience, HS256)
+ * and validates that `sub` is a valid MongoDB ObjectId.
  * Attaches only identity claims ({ sub, email }) to req.user.
  * Role and isVerified are NEVER trusted from JWT claims.
  */
@@ -63,8 +65,17 @@ export function verifyToken(req, res, next) {
       });
     }
 
+    const sub = String(decoded.sub).trim();
+    if (!mongoose.Types.ObjectId.isValid(sub)) {
+      return res.status(401).json({
+        success: false,
+        message: "Invalid token subject.",
+        code: "INVALID_SUBJECT",
+      });
+    }
+
     req.user = {
-      sub: String(decoded.sub),
+      sub,
       email: String(decoded.email).toLowerCase().trim(),
     };
     return next();
@@ -80,14 +91,14 @@ export function verifyToken(req, res, next) {
 
 /**
  * Creates a role-checking middleware that fetches the authoritative user record
- * from MongoDB by req.user.email.
+ * from MongoDB by _id (derived from req.user.sub) and verifies email match.
  */
 export function createRoleMiddleware(
   { allowedRoles = null, requireVerifiedOperator = false } = {},
-  findUserByEmail = (email) => User.findOne({ email }).lean()
+  findUserById = (id) => User.findById(id).lean()
 ) {
   return async function authorizeRole(req, res, next) {
-    if (!req.user?.email) {
+    if (!req.user?.sub || !req.user?.email) {
       return res.status(401).json({
         success: false,
         message: "Authentication required.",
@@ -95,13 +106,30 @@ export function createRoleMiddleware(
       });
     }
 
+    if (!mongoose.Types.ObjectId.isValid(req.user.sub)) {
+      return res.status(401).json({
+        success: false,
+        message: "Invalid token subject.",
+        code: "INVALID_SUBJECT",
+      });
+    }
+
     try {
-      const dbUser = await findUserByEmail(req.user.email);
+      const dbUser = await findUserById(req.user.sub);
       if (!dbUser) {
         return res.status(403).json({
           success: false,
           message: "Access forbidden. User account not found.",
           code: "FORBIDDEN",
+        });
+      }
+
+      const dbEmail = String(dbUser.email || "").toLowerCase().trim();
+      if (!dbEmail || dbEmail !== req.user.email) {
+        return res.status(403).json({
+          success: false,
+          message: "Access forbidden. Token identity mismatch.",
+          code: "IDENTITY_MISMATCH",
         });
       }
 
