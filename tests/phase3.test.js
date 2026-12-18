@@ -475,7 +475,7 @@ test("[MOCKED GATEWAY] handlePaymentFailureOrCancel rejects forged, malformed, u
 
 test("[MOCKED ATOMIC CONCURRENCY] Two distinct orders competing for exact last stock via Promise.all", async () => {
   // Note: Simulates atomic conditional stock decrement & transaction serialization;
-  // does not prove real MongoDB replica-set transaction behavior.
+  // this mocked test does NOT replace a real MongoDB replica-set integration test.
   const batchId = SAMPLE_BATCH._id;
   let batchAvailableKg = 5;
 
@@ -582,4 +582,121 @@ test("[MOCKED ATOMIC CONCURRENCY] Two distinct orders competing for exact last s
     handlePaymentSuccess({ tran_id: "KH-RACE-A", val_id: "VAL-A" }, sharedDeps("KH-RACE-A")),
   ]);
   assert.equal(batchAvailableKg, 0);
+});
+
+test("[MOCKED GATEWAY] Regression: authoritative gateway status, strict BDT currency, duplicate fail/cancel, and VALID protection", async () => {
+  const pendingOrder = {
+    _id: new mongoose.Types.ObjectId(),
+    batchId: SAMPLE_BATCH._id,
+    tranId: "KH-REG-1",
+    totalAmount: 680,
+    status: "pending",
+    paymentStatus: "unpaid",
+    buyerEmail: "buyer@example.com",
+    operatorEmail: "farmer@example.com",
+    cropName: "Himsagar Mango",
+  };
+
+  // 1. /cancel callback with authoritative FAILED -> stores FAILED and redirects to /payment/fail
+  let storedDoc = null;
+  const cancelGotFailed = await handlePaymentFailureOrCancel({ tran_id: "KH-REG-1" }, "CANCELLED", {
+    findOrderByTranId: async () => pendingOrder,
+    queryGatewayByTranId: async () => ({
+      element: [{ status: "FAILED", tran_id: "KH-REG-1", amount: "680", currency_type: "BDT" }],
+    }),
+    markOrderFailed: async () => ({ ...pendingOrder, status: "failed" }),
+    upsertNonValidPayment: async (_tId, doc) => {
+      storedDoc = doc;
+      return doc;
+    },
+  });
+  assert.equal(storedDoc.status, "FAILED");
+  assert.ok(cancelGotFailed.includes("/payment/fail"));
+
+  // 2. /fail callback with authoritative CANCELLED -> stores CANCELLED and redirects to /payment/cancel
+  storedDoc = null;
+  const failGotCancelled = await handlePaymentFailureOrCancel({ tran_id: "KH-REG-1" }, "FAILED", {
+    findOrderByTranId: async () => pendingOrder,
+    queryGatewayByTranId: async () => ({
+      element: [{ status: "CANCELLED", tran_id: "KH-REG-1", amount: "680", currency_type: "BDT" }],
+    }),
+    markOrderFailed: async () => ({ ...pendingOrder, status: "failed" }),
+    upsertNonValidPayment: async (_tId, doc) => {
+      storedDoc = doc;
+      return doc;
+    },
+  });
+  assert.equal(storedDoc.status, "CANCELLED");
+  assert.ok(failGotCancelled.includes("/payment/cancel"));
+
+  // 3. EXPIRED and UNATTEMPTED map to FAILED per Payment model enum
+  for (const gwStatus of ["EXPIRED", "UNATTEMPTED"]) {
+    storedDoc = null;
+    await handlePaymentFailureOrCancel({ tran_id: "KH-REG-1" }, "CANCELLED", {
+      findOrderByTranId: async () => pendingOrder,
+      queryGatewayByTranId: async () => ({
+        element: [{ status: gwStatus, tran_id: "KH-REG-1", amount: "680", currency_type: "BDT" }],
+      }),
+      markOrderFailed: async () => ({ ...pendingOrder, status: "failed" }),
+      upsertNonValidPayment: async (_tId, doc) => {
+        storedDoc = doc;
+        return doc;
+      },
+    });
+    assert.equal(storedDoc.status, "FAILED");
+  }
+
+  // 4. Reject missing currency, USD currency, wrong amount, wrong tran_id, and unknown status
+  const invalidGatewayPayloads = [
+    { status: "FAILED", tran_id: "KH-REG-1", amount: "680" }, // missing currency_type
+    { status: "FAILED", tran_id: "KH-REG-1", amount: "680", currency_type: "USD" },
+    { status: "FAILED", tran_id: "KH-REG-1", amount: "100", currency_type: "BDT" },
+    { status: "FAILED", tran_id: "KH-OTHER", amount: "680", currency_type: "BDT" },
+    { status: "UNKNOWN_STATUS", tran_id: "KH-REG-1", amount: "680", currency_type: "BDT" },
+  ];
+
+  for (const badEl of invalidGatewayPayloads) {
+    let mutated = false;
+    await handlePaymentFailureOrCancel({ tran_id: "KH-REG-1" }, "FAILED", {
+      findOrderByTranId: async () => pendingOrder,
+      queryGatewayByTranId: async () => ({ element: [badEl] }),
+      markOrderFailed: async () => {
+        mutated = true;
+        return pendingOrder;
+      },
+      upsertNonValidPayment: async () => {
+        mutated = true;
+      },
+    });
+    assert.equal(mutated, false, `Must not mutate DB for payload: ${JSON.stringify(badEl)}`);
+  }
+
+  // 5. Duplicate verified fail/cancel callback when order is already 'failed' -> no duplicate write
+  let paymentUpserts = 0;
+  await handlePaymentFailureOrCancel({ tran_id: "KH-REG-1" }, "FAILED", {
+    findOrderByTranId: async () => ({ ...pendingOrder, status: "failed" }),
+    queryGatewayByTranId: async () => ({
+      element: [{ status: "FAILED", tran_id: "KH-REG-1", amount: "680", currency_type: "BDT" }],
+    }),
+    markOrderFailed: async () => null, // { status: 'pending', paymentStatus: 'unpaid' } does not match
+    upsertNonValidPayment: async () => {
+      paymentUpserts += 1;
+    },
+  });
+  assert.equal(paymentUpserts, 0);
+
+  // 6. Existing VALID payment protection (E11000 ignored safely if VALID exists)
+  const validProtected = await handlePaymentFailureOrCancel({ tran_id: "KH-REG-1" }, "FAILED", {
+    findOrderByTranId: async () => pendingOrder,
+    queryGatewayByTranId: async () => ({
+      element: [{ status: "FAILED", tran_id: "KH-REG-1", amount: "680", currency_type: "BDT" }],
+    }),
+    markOrderFailed: async () => ({ ...pendingOrder, status: "failed" }),
+    upsertNonValidPayment: async () => {
+      const err = new Error("E11000");
+      err.code = 11000;
+      throw err;
+    },
+  });
+  assert.ok(validProtected.includes("/payment/fail"));
 });

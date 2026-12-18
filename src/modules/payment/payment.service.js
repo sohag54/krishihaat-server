@@ -365,7 +365,7 @@ export async function handlePaymentFailureOrCancel(
       el?.tran_id === order.tranId &&
       Number.isFinite(Number(el?.amount)) &&
       Number(el.amount) === order.totalAmount &&
-      (!el?.currency_type || el.currency_type === "BDT")
+      el?.currency_type === "BDT"
   );
 
   // If gateway reports a VALID transaction, never mark failed/cancelled
@@ -377,20 +377,28 @@ export async function handlePaymentFailureOrCancel(
   }
 
   // Only mutate DB when SSLCommerz authoritatively confirms a non-valid terminal state
-  const allowedGatewayFailureStatuses = new Set([
-    "FAILED",
-    "CANCELLED",
-    "EXPIRED",
-    "UNATTEMPTED",
+  // EXPIRED and UNATTEMPTED map to FAILED per Payment model enum ['VALID', 'FAILED', 'CANCELLED']
+  const gatewayStatusMap = new Map([
+    ["FAILED", "FAILED"],
+    ["CANCELLED", "CANCELLED"],
+    ["EXPIRED", "FAILED"],
+    ["UNATTEMPTED", "FAILED"],
   ]);
+
   const confirmedFailure = matchingElements.find((el) =>
-    allowedGatewayFailureStatuses.has(String(el?.status || "").toUpperCase())
+    gatewayStatusMap.has(String(el?.status || "").toUpperCase())
   );
 
   if (!confirmedFailure) {
-    // Forged, malformed, or unverified callback — do NOT mutate order or payment
+    // Forged, malformed, missing-currency, or unverified callback — do NOT mutate order or payment
     return `${clientUrl}/payment/${routeSegment}?batchId=${order.batchId}&tranId=${encodeURIComponent(tranId)}`;
   }
+
+  const authoritativePaymentStatus = gatewayStatusMap.get(
+    String(confirmedFailure.status).toUpperCase()
+  );
+  const authoritativeSegment =
+    authoritativePaymentStatus === "CANCELLED" ? "cancel" : "fail";
 
   const updatedOrder = await markOrderFailed(tranId);
   if (updatedOrder) {
@@ -402,7 +410,7 @@ export async function handlePaymentFailureOrCancel(
         valId: "",
         amount: order.totalAmount,
         currency: "BDT",
-        status: outcomeStatus,
+        status: authoritativePaymentStatus,
         cardType: String(confirmedFailure.card_type || callbackBody?.card_type || ""),
         buyerEmail: order.buyerEmail,
         operatorEmail: order.operatorEmail,
@@ -415,5 +423,5 @@ export async function handlePaymentFailureOrCancel(
     }
   }
 
-  return `${clientUrl}/payment/${routeSegment}?batchId=${order.batchId}&tranId=${encodeURIComponent(tranId)}`;
+  return `${clientUrl}/payment/${authoritativeSegment}?batchId=${order.batchId}&tranId=${encodeURIComponent(tranId)}`;
 }
