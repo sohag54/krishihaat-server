@@ -1,0 +1,45 @@
+import express from "express";
+import cors from "cors";
+import { getDBState } from "./config/db.js";
+import { errorHandler, notFoundHandler } from "./middlewares/errorHandler.js";
+
+const app = express();
+
+const allowedOrigins = [
+  process.env.CLIENT_URL,
+  "http://localhost:3000",
+].filter(Boolean);
+
+app.use(
+  cors({
+    origin(origin, callback) {
+      // Allow server-to-server requests (e.g. SSLCommerz callbacks, curl) or configured origins
+      if (!origin || allowedOrigins.includes(origin)) {
+        return callback(null, true);
+      }
+      return callback(new Error(`CORS policy blocked origin: ${origin}`));
+    },
+    credentials: true,
+  })
+);
+
+// Parse JSON and SSLCommerz form-encoded POST bodies
+app.use(express.json());
+app.use(express.urlencoded({ extended: true }));
+
+// Health check endpoint
+app.get("/api/health", (_req, res) => {
+  res.status(200).json({
+    success: true,
+    status: "ok",
+    service: "krishihaat-server",
+    database: getDBState(),
+    timestamp: new Date().toISOString(),
+  });
+});
+
+// 404 & Global Error Handling
+app.use(notFoundHandler);
+app.use(errorHandler);
+
+export default app;
