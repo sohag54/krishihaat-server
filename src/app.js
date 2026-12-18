@@ -4,6 +4,8 @@ import { getDBState } from "./config/db.js";
 import { errorHandler, notFoundHandler } from "./middlewares/errorHandler.js";
 import cropRoutes from "./modules/crop/crop.route.js";
 import batchRoutes from "./modules/batch/batch.route.js";
+import orderRoutes from "./modules/order/order.route.js";
+import paymentRoutes from "./modules/payment/payment.route.js";
 
 const app = express();
 
@@ -40,9 +42,11 @@ app.get("/api/health", (_req, res) => {
   });
 });
 
-// Phase 2 public & crop routes
+// Phase 2 & 3 routes
 app.use("/api/crops", cropRoutes);
 app.use("/api/batches", batchRoutes);
+app.use("/api/orders", orderRoutes);
+app.use("/api/payment", paymentRoutes);
 
 // 404 & Global Error Handling
 app.use(notFoundHandler);
