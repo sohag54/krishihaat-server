@@ -189,3 +189,90 @@ export async function getOrderByTranId(tranId, buyerEmail) {
   const payment = await Payment.findOne({ tranId: cleanTranId }).lean();
   return { order, payment };
 }
+
+/**
+ * Optional Feature #1: Submits a 1-5 star review on a delivered order owned by the buyer.
+ * Uses an atomic conditional update so an order can only be reviewed once.
+ */
+export async function submitOrderReview(
+  orderId,
+  payload,
+  buyerEmail,
+  {
+    atomicSetReview = (id, email, reviewDoc) =>
+      Order.findOneAndUpdate(
+        {
+          _id: id,
+          buyerEmail: email,
+          status: "delivered",
+          $or: [{ review: null }, { review: { $exists: false } }],
+        },
+        { $set: { review: reviewDoc } },
+        { new: true, runValidators: true }
+      ).lean(),
+    findOrderById = (id) => Order.findById(id).lean(),
+  } = {}
+) {
+  if (!mongoose.Types.ObjectId.isValid(orderId)) {
+    throw createHttpError(400, "Invalid order ID.", "INVALID_ID");
+  }
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
+    throw createHttpError(400, "Invalid review payload.", "VALIDATION_ERROR");
+  }
+
+  const rating = Number(payload.rating);
+  if (!Number.isInteger(rating) || rating < 1 || rating > 5) {
+    throw createHttpError(
+      400,
+      "Rating must be a whole number between 1 and 5.",
+      "VALIDATION_ERROR"
+    );
+  }
+
+  let comment = "";
+  if (payload.comment !== undefined) {
+    if (typeof payload.comment !== "string") {
+      throw createHttpError(400, "Review comment must be text.", "VALIDATION_ERROR");
+    }
+    comment = payload.comment.trim();
+    if (comment.length > 500) {
+      throw createHttpError(
+        400,
+        "Review comment cannot exceed 500 characters.",
+        "VALIDATION_ERROR"
+      );
+    }
+  }
+
+  const email = String(buyerEmail).toLowerCase().trim();
+  const reviewDoc = {
+    rating,
+    comment,
+    createdAt: new Date(),
+  };
+
+  const updated = await atomicSetReview(orderId, email, reviewDoc);
+  if (updated) {
+    return updated;
+  }
+
+  const existing = await findOrderById(orderId);
+  if (!existing) {
+    throw createHttpError(404, "Order not found.", "NOT_FOUND");
+  }
+  if (existing.buyerEmail !== email) {
+    throw createHttpError(403, "You can only review your own orders.", "FORBIDDEN");
+  }
+  if (existing.status !== "delivered") {
+    throw createHttpError(
+      400,
+      "Only delivered orders can be reviewed.",
+      "ORDER_NOT_DELIVERED"
+    );
+  }
+  throw createHttpError(
+    400,
+    "This order has already been reviewed.",
+    "ALREADY_REVIEWED"
+  );
+}

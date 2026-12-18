@@ -31,3 +31,16 @@ export async function getOrderByTran(req, res, next) {
     next(error);
   }
 }
+
+export async function submitReview(req, res, next) {
+  try {
+    const order = await orderService.submitOrderReview(
+      req.params.id,
+      req.body,
+      req.dbUser.email
+    );
+    res.status(200).json({ success: true, order });
+  } catch (error) {
+    next(error);
+  }
+}
