@@ -108,21 +108,54 @@ test("[MOCKED DB] updateOperatorBatch enforces ownership, open status, and total
     (err) => err.statusCode === 400 && err.code === "TOTAL_BELOW_SOLD"
   );
 
-  // Valid increase recalculates availableKg = 150 - 40 = 110
-  const updated = await updateOperatorBatch(batchId, { totalKg: 150 }, "op@example.com", {
+  // Valid increase recalculates via atomic $inc delta (+50) rather than stale $set
+  let capturedFilter = null;
+  let capturedUpdateOp = null;
+  await updateOperatorBatch(batchId, { totalKg: 150 }, "op@example.com", {
     findBatch: async () => baseBatch,
-    saveBatchUpdate: async (_id, update) => update,
+    atomicUpdateBatch: async (filter, updateOp) => {
+      capturedFilter = filter;
+      capturedUpdateOp = updateOp;
+      return { ...baseBatch, totalKg: 150, availableKg: 110 };
+    },
   });
-  assert.equal(updated.totalKg, 150);
-  assert.equal(updated.availableKg, 110);
+  assert.equal(capturedFilter.status, "open");
+  assert.deepEqual(capturedUpdateOp.$inc, { totalKg: 50, availableKg: 50 });
+
+  // Concurrent stock reduction conflict on negative delta returns 409 CONFLICT
+  await assert.rejects(
+    () =>
+      updateOperatorBatch(batchId, { totalKg: 80 }, "op@example.com", {
+        findBatch: async () => baseBatch,
+        atomicUpdateBatch: async () => null,
+      }),
+    (err) => err.statusCode === 409 && err.code === "CONFLICT"
+  );
+
+  // Rejects javascript: XSS URL in image
+  await assert.rejects(
+    () =>
+      updateOperatorBatch(batchId, { image: "javascript:alert(1)" }, "op@example.com", {
+        findBatch: async () => baseBatch,
+      }),
+    (err) => err.statusCode === 400 && err.code === "VALIDATION_ERROR"
+  );
 });
 
-test("[MOCKED DB] deleteOperatorBatch blocks deletion when confirmed orders exist", async () => {
+test("[MOCKED DB] deleteOperatorBatch blocks deletion when confirmed orders exist or batch is not open", async () => {
   const batchId = new mongoose.Types.ObjectId().toString();
   await assert.rejects(
     () =>
       deleteOperatorBatch(batchId, "op@example.com", {
-        findBatch: async () => ({ _id: batchId, operatorEmail: "op@example.com" }),
+        findBatch: async () => ({ _id: batchId, operatorEmail: "op@example.com", status: "dispatched" }),
+      }),
+    (err) => err.statusCode === 400 && err.code === "BATCH_NOT_OPEN"
+  );
+
+  await assert.rejects(
+    () =>
+      deleteOperatorBatch(batchId, "op@example.com", {
+        findBatch: async () => ({ _id: batchId, operatorEmail: "op@example.com", status: "open" }),
         hasConfirmedOrders: async () => ({ _id: "order-1" }),
       }),
     (err) => err.statusCode === 400 && err.code === "BATCH_HAS_ORDERS"
@@ -206,4 +239,14 @@ test("[MOCKED DB] setOperatorVerification & updateMyProfile enforce role and fie
   assert.equal(saved.name, "New Name");
   assert.equal("email" in saved, false);
   assert.equal("role" in saved, false);
+
+  // Rejects javascript: XSS URL in profile image
+  await assert.rejects(
+    () =>
+      updateMyProfile(
+        { _id: userId, role: "user", email: "real@example.com" },
+        { image: "javascript:alert(1)" }
+      ),
+    (err) => err.statusCode === 400 && err.code === "VALIDATION_ERROR"
+  );
 });

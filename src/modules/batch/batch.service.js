@@ -204,6 +204,21 @@ const ALLOWED_BATCH_TRANSITIONS = {
   cancelled: [],
 };
 
+function assertHttpUrl(value, fieldName) {
+  if (typeof value !== "string" || !value.trim()) {
+    throw createHttpError(400, `${fieldName} is required.`, "VALIDATION_ERROR");
+  }
+  const trimmed = value.trim();
+  if (!/^https?:\/\/.+/i.test(trimmed)) {
+    throw createHttpError(
+      400,
+      `${fieldName} must be a valid http:// or https:// URL.`,
+      "VALIDATION_ERROR"
+    );
+  }
+  return trimmed;
+}
+
 export function validateBatchNumericFields({ totalKg, pricePerKg, minOrderKg, deliveryCharge }) {
   if (typeof totalKg !== "number" || !Number.isFinite(totalKg) || totalKg <= 0) {
     throw createHttpError(400, "totalKg must be a positive number.", "VALIDATION_ERROR");
@@ -245,13 +260,14 @@ export async function createBatch(
     throw createHttpError(400, "Invalid batch payload.", "VALIDATION_ERROR");
   }
 
-  const { cropId, title, description, image, district, harvestDate } = payload;
+  const { cropId, title, description, district, harvestDate } = payload;
   if (!cropId || !mongoose.Types.ObjectId.isValid(String(cropId))) {
     throw createHttpError(400, "Valid cropId is required.", "INVALID_ID");
   }
-  if (!title?.trim() || !description?.trim() || !image?.trim() || !district?.trim()) {
+  if (!title?.trim() || !description?.trim() || !district?.trim()) {
     throw createHttpError(400, "Title, description, image, and district are required.", "VALIDATION_ERROR");
   }
+  const image = assertHttpUrl(payload.image, "image");
 
   const parsedHarvestDate = new Date(harvestDate);
   if (Number.isNaN(parsedHarvestDate.getTime()) || parsedHarvestDate.getTime() <= now()) {
@@ -303,20 +319,24 @@ export async function updateOperatorBatch(
   operatorEmail,
   {
     findBatch = (batchId) => Batch.findById(batchId).lean(),
-    saveBatchUpdate = (batchId, update) =>
-      Batch.findByIdAndUpdate(batchId, { $set: update }, { new: true, runValidators: true }).lean(),
+    atomicUpdateBatch = (filter, updateOp) =>
+      Batch.findOneAndUpdate(filter, updateOp, { new: true, runValidators: true }).lean(),
     now = () => Date.now(),
   } = {}
 ) {
   if (!mongoose.Types.ObjectId.isValid(id)) {
     throw createHttpError(400, "Invalid batch ID.", "INVALID_ID");
   }
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
+    throw createHttpError(400, "Invalid batch update payload.", "VALIDATION_ERROR");
+  }
 
+  const email = String(operatorEmail).toLowerCase().trim();
   const batch = await findBatch(id);
   if (!batch) {
     throw createHttpError(404, "Harvest batch not found.", "NOT_FOUND");
   }
-  if (batch.operatorEmail !== String(operatorEmail).toLowerCase().trim()) {
+  if (batch.operatorEmail !== email) {
     throw createHttpError(403, "You can only edit your own batches.", "FORBIDDEN");
   }
   if (batch.status !== "open") {
@@ -337,6 +357,10 @@ export async function updateOperatorBatch(
     deliveryCharge: nextDeliveryCharge,
   });
 
+  if (nextMinOrderKg > nextTotalKg) {
+    throw createHttpError(400, "minOrderKg cannot exceed totalKg.", "VALIDATION_ERROR");
+  }
+
   if (nextTotalKg < soldKg) {
     throw createHttpError(
       400,
@@ -345,21 +369,22 @@ export async function updateOperatorBatch(
     );
   }
 
-  const update = {
-    totalKg: nextTotalKg,
-    availableKg: nextTotalKg - soldKg,
+  const setFields = {
     pricePerKg: nextPricePerKg,
     minOrderKg: nextMinOrderKg,
     deliveryCharge: nextDeliveryCharge,
   };
 
-  for (const field of ["title", "description", "image", "district"]) {
+  for (const field of ["title", "description", "district"]) {
     if (payload[field] !== undefined) {
       if (typeof payload[field] !== "string" || !payload[field].trim()) {
         throw createHttpError(400, `${field} cannot be empty.`, "VALIDATION_ERROR");
       }
-      update[field] = payload[field].trim();
+      setFields[field] = payload[field].trim();
     }
+  }
+  if (payload.image !== undefined) {
+    setFields.image = assertHttpUrl(payload.image, "image");
   }
 
   if (payload.harvestDate !== undefined) {
@@ -367,10 +392,31 @@ export async function updateOperatorBatch(
     if (Number.isNaN(parsedDate.getTime()) || parsedDate.getTime() <= now()) {
       throw createHttpError(400, "harvestDate must be a future date.", "VALIDATION_ERROR");
     }
-    update.harvestDate = parsedDate;
+    setFields.harvestDate = parsedDate;
   }
 
-  return saveBatchUpdate(id, update);
+  // Atomic conditional delta update prevents overwriting concurrent payment stock decrements
+  const deltaKg = nextTotalKg - batch.totalKg;
+  const filter = {
+    _id: batch._id,
+    operatorEmail: email,
+    status: "open",
+    ...(deltaKg < 0 ? { availableKg: { $gte: -deltaKg } } : {}),
+  };
+  const updateOp = {
+    $set: setFields,
+    ...(deltaKg !== 0 ? { $inc: { totalKg: deltaKg, availableKg: deltaKg } } : {}),
+  };
+
+  const updated = await atomicUpdateBatch(filter, updateOp);
+  if (!updated) {
+    throw createHttpError(
+      409,
+      "Batch stock or status changed concurrently; please refresh and retry.",
+      "CONFLICT"
+    );
+  }
+  return updated;
 }
 
 export async function deleteOperatorBatch(
@@ -383,19 +429,24 @@ export async function deleteOperatorBatch(
         batchId,
         status: { $in: ["confirmed", "dispatched", "delivered"] },
       }),
-    deleteById = (batchId) => Batch.findByIdAndDelete(batchId).lean(),
+    deleteOpenBatch = (batchId, email) =>
+      Batch.findOneAndDelete({ _id: batchId, operatorEmail: email, status: "open" }).lean(),
   } = {}
 ) {
   if (!mongoose.Types.ObjectId.isValid(id)) {
     throw createHttpError(400, "Invalid batch ID.", "INVALID_ID");
   }
 
+  const email = String(operatorEmail).toLowerCase().trim();
   const batch = await findBatch(id);
   if (!batch) {
     throw createHttpError(404, "Harvest batch not found.", "NOT_FOUND");
   }
-  if (batch.operatorEmail !== String(operatorEmail).toLowerCase().trim()) {
+  if (batch.operatorEmail !== email) {
     throw createHttpError(403, "You can only delete your own batches.", "FORBIDDEN");
+  }
+  if (batch.status !== "open") {
+    throw createHttpError(400, "Only open batches can be deleted.", "BATCH_NOT_OPEN");
   }
 
   const locked = await hasConfirmedOrders(batch._id);
@@ -407,7 +458,11 @@ export async function deleteOperatorBatch(
     );
   }
 
-  return deleteById(batch._id);
+  const deleted = await deleteOpenBatch(batch._id, email);
+  if (!deleted) {
+    throw createHttpError(409, "Batch could not be deleted; status may have changed.", "CONFLICT");
+  }
+  return deleted;
 }
 
 export async function transitionBatchStatus(
@@ -433,6 +488,9 @@ export async function transitionBatchStatus(
 ) {
   if (!mongoose.Types.ObjectId.isValid(id)) {
     throw createHttpError(400, "Invalid batch ID.", "INVALID_ID");
+  }
+  if (typeof nextStatus !== "string" || !nextStatus.trim()) {
+    throw createHttpError(400, "Target status is required.", "VALIDATION_ERROR");
   }
 
   const batch = await findBatch(id);

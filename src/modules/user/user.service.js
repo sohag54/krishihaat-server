@@ -35,7 +35,15 @@ export async function updateMyProfile(
       if (typeof payload[field] !== "string") {
         throw createHttpError(400, `${field} must be a string.`, "VALIDATION_ERROR");
       }
-      allowed[field] = payload[field].trim();
+      const trimmed = payload[field].trim();
+      if (field === "image" && trimmed && !/^https?:\/\/.+/i.test(trimmed)) {
+        throw createHttpError(
+          400,
+          "image must be a valid http:// or https:// URL.",
+          "VALIDATION_ERROR"
+        );
+      }
+      allowed[field] = trimmed;
     }
   }
   if (dbUser.role === "operator" && payload.farmName !== undefined) {
