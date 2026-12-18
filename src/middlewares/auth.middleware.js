@@ -37,8 +37,18 @@ export function verifyToken(req, res, next) {
     });
   }
 
+  let secret;
   try {
-    const secret = getJwtSecret();
+    secret = getJwtSecret();
+  } catch (error) {
+    return res.status(500).json({
+      success: false,
+      message: error.message || "Server authentication misconfiguration.",
+      code: "SERVER_MISCONFIGURED",
+    });
+  }
+
+  try {
     const decoded = jwt.verify(token, secret, {
       algorithms: [JWT_ALGORITHM],
       issuer: JWT_ISSUER,

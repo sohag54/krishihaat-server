@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import jwt from "jsonwebtoken";
 import mongoose from "mongoose";
 
+import { connectDB } from "../src/config/db.js";
 import User from "../src/modules/user/user.model.js";
 import Crop from "../src/modules/crop/crop.model.js";
 import Batch from "../src/modules/batch/batch.model.js";
@@ -231,4 +232,76 @@ test("verifyToken accepts valid JWT and role middlewares enforce authoritative D
     opNext = true;
   });
   assert.equal(opNext, true);
+});
+
+test("[MOCKED DB] Role changes in MongoDB after JWT issuance take effect immediately", async () => {
+  const token = jwt.sign(
+    { email: "dynamic@example.com" },
+    TEST_SECRET,
+    { algorithm: "HS256", issuer: JWT_ISSUER, audience: JWT_AUDIENCE, subject: "65f000000000000000000099", expiresIn: "15m" }
+  );
+
+  const req = { headers: { authorization: `Bearer ${token}` } };
+  verifyToken(req, createMockRes(), () => {});
+
+  // Initially DB says 'admin'
+  let dbRole = "admin";
+  const adminGuard = createRoleMiddleware(
+    { allowedRoles: ["admin"] },
+    async () => ({ email: "dynamic@example.com", role: dbRole, isVerified: false })
+  );
+
+  let allowed = false;
+  await adminGuard(req, createMockRes(), () => {
+    allowed = true;
+  });
+  assert.equal(allowed, true);
+
+  // Admin is demoted in MongoDB while the same 15m JWT is still valid
+  dbRole = "user";
+  const demotedRes = createMockRes();
+  await adminGuard(req, demotedRes, () => {
+    throw new Error("demoted user must not pass adminGuard");
+  });
+  assert.equal(demotedRes.statusCode, 403);
+});
+
+test("Missing JWT_SECRET fails securely with 500 SERVER_MISCONFIGURED", () => {
+  const prevSecret = process.env.JWT_SECRET;
+  delete process.env.JWT_SECRET;
+
+  try {
+    const res = createMockRes();
+    verifyToken(
+      { headers: { authorization: "Bearer some.jwt.token" } },
+      res,
+      () => {
+        throw new Error("should not call next");
+      }
+    );
+    assert.equal(res.statusCode, 500);
+    assert.equal(res.body.code, "SERVER_MISCONFIGURED");
+  } finally {
+    process.env.JWT_SECRET = prevSecret;
+  }
+});
+
+test("Database connection failure behavior in development and production", async () => {
+  const prevUri = process.env.MONGODB_URI;
+  const prevEnv = process.env.NODE_ENV;
+  delete process.env.MONGODB_URI;
+
+  try {
+    process.env.NODE_ENV = "development";
+    const devResult = await connectDB();
+    assert.deepEqual(devResult, { connected: false, state: "disconnected" });
+
+    process.env.NODE_ENV = "production";
+    await assert.rejects(async () => {
+      await connectDB();
+    }, /MONGODB_URI is not set/);
+  } finally {
+    if (prevUri !== undefined) process.env.MONGODB_URI = prevUri;
+    process.env.NODE_ENV = prevEnv;
+  }
 });
