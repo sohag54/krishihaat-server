@@ -425,3 +425,14 @@ export async function handlePaymentFailureOrCancel(
 
   return `${clientUrl}/payment/${authoritativeSegment}?batchId=${order.batchId}&tranId=${encodeURIComponent(tranId)}`;
 }
+
+/**
+ * Returns payment history strictly for the authenticated buyer.
+ */
+export async function getMyPayments(buyerEmail) {
+  return Payment.find({
+    buyerEmail: String(buyerEmail).toLowerCase().trim(),
+  })
+    .sort({ createdAt: -1 })
+    .lean();
+}
