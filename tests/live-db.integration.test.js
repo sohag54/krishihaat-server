@@ -35,8 +35,13 @@ test(
       assert.equal(mongooseUser.role, "operator");
       assert.equal(mongooseUser.isVerified, false);
 
-      // Verify unique index enforcement on payments.tranId
-      await Payment.syncIndexes();
+      // Verify unique index enforcement on payments.tranId without dropping unrelated indexes
+      await Payment.createIndexes();
+      const paymentIndexes = await Payment.collection.indexes();
+      assert.ok(
+        paymentIndexes.some((idx) => idx.key?.tranId === 1 && idx.unique === true),
+        "payments.tranId unique index must exist"
+      );
       const basePayment = {
         orderId: new mongoose.Types.ObjectId(),
         batchId: new mongoose.Types.ObjectId(),
