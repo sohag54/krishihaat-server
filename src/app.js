@@ -9,6 +9,7 @@ import paymentRoutes from "./modules/payment/payment.route.js";
 import userRoutes from "./modules/user/user.route.js";
 import operatorRoutes from "./modules/batch/operator.route.js";
 import adminRoutes from "./modules/admin/admin.route.js";
+import aiRoutes from "./modules/ai/ai.route.js";
 
 const app = express();
 
@@ -54,6 +55,7 @@ app.use("/api/payments", paymentRoutes);
 app.use("/api/users", userRoutes);
 app.use("/api/operator", operatorRoutes);
 app.use("/api/admin", adminRoutes);
+app.use("/api/ai", aiRoutes);
 
 // 404 & Global Error Handling
 app.use(notFoundHandler);
