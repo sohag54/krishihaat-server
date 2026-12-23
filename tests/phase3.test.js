@@ -1,6 +1,8 @@
+import http from "node:http";
 import test from "node:test";
 import assert from "node:assert/strict";
 import mongoose from "mongoose";
+import app from "../src/app.js";
 import { createPreOrder, calculateOrderTotal } from "../src/modules/order/order.service.js";
 import {
   handlePaymentFailureOrCancel,
@@ -776,5 +778,60 @@ test("[MOCKED GATEWAY] initSslCommerzPayment includes ship_postcode, cus_postcod
     else process.env.SSLCOMMERZ_STORE_ID = prevId;
     if (prevPass === undefined) delete process.env.SSLCOMMERZ_STORE_PASSWD;
     else process.env.SSLCOMMERZ_STORE_PASSWD = prevPass;
+  }
+});
+
+test("CORS exempts only SSLCommerz POST callback routes and blocks unauthorized origins elsewhere", async () => {
+  const server = http.createServer(app);
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address();
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  try {
+    // 1. SSLCommerz POST callbacks with Origin: https://sandbox.sslcommerz.com bypass global CORS rejection
+    for (const path of ["/api/payment/success", "/api/payment/fail", "/api/payment/cancel"]) {
+      const res = await fetch(`${baseUrl}${path}`, {
+        method: "POST",
+        redirect: "manual",
+        headers: {
+          "Content-Type": "application/x-www-form-urlencoded",
+          Origin: "https://sandbox.sslcommerz.com",
+        },
+        body: "",
+      });
+      assert.equal(res.status, 303, `${path} should reach payment controller and redirect (303)`);
+      assert.ok(
+        res.headers.get("location")?.includes("/payment/"),
+        `${path} should redirect to client payment status page`
+      );
+    }
+
+    // 2. /api/payment/ipn POST with SSLCommerz origin is not blocked by CORS (reaches 404, not 500 CORS)
+    const ipnRes = await fetch(`${baseUrl}/api/payment/ipn`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/x-www-form-urlencoded",
+        Origin: "https://sandbox.sslcommerz.com",
+      },
+      body: "",
+    });
+    assert.equal(ipnRes.status, 404);
+
+    // 3. Normal API routes still reject unauthorized origins (including sandbox.sslcommerz.com)
+    for (const [method, path, origin] of [
+      ["GET", "/api/health", "https://evil.example"],
+      ["GET", "/api/payment/my", "https://sandbox.sslcommerz.com"],
+      ["POST", "/api/orders", "https://evil.example"],
+    ]) {
+      const res = await fetch(`${baseUrl}${path}`, {
+        method,
+        headers: { Origin: origin },
+      });
+      const body = await res.json();
+      assert.equal(res.status, 500);
+      assert.match(body.message, /CORS policy blocked origin/);
+    }
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
   }
 });

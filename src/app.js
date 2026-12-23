@@ -21,18 +21,37 @@ const allowedOrigins = [
   .map((o) => o.trim().replace(/\/$/, ""))
   .filter(Boolean);
 
-app.use(
-  cors({
-    origin(origin, callback) {
-      // Allow server-to-server requests (e.g. SSLCommerz callbacks, curl) or configured origins
-      if (!origin || allowedOrigins.includes(origin)) {
-        return callback(null, true);
-      }
-      return callback(new Error(`CORS policy blocked origin: ${origin}`));
-    },
-    credentials: true,
-  })
-);
+const SSLCOMMERZ_CALLBACK_PATHS = new Set([
+  "/api/payment/success",
+  "/api/payment/fail",
+  "/api/payment/cancel",
+  "/api/payment/ipn",
+]);
+
+function isSslCommerzCallbackRequest(req) {
+  const normalizedPath =
+    req.path.length > 1 ? req.path.replace(/\/+$/, "") : req.path;
+  return req.method === "POST" && SSLCOMMERZ_CALLBACK_PATHS.has(normalizedPath);
+}
+
+const strictCorsMiddleware = cors({
+  origin(origin, callback) {
+    // Allow server-to-server requests (no Origin header) or configured origins
+    if (!origin || allowedOrigins.includes(origin)) {
+      return callback(null, true);
+    }
+    return callback(new Error(`CORS policy blocked origin: ${origin}`));
+  },
+  credentials: true,
+});
+
+app.use((req, res, next) => {
+  // SSLCommerz success/fail/cancel/ipn arrive as cross-site form POSTs with Origin: https://sandbox.sslcommerz.com
+  if (isSslCommerzCallbackRequest(req)) {
+    return next();
+  }
+  return strictCorsMiddleware(req, res, next);
+});
 
 // Parse JSON and SSLCommerz form-encoded POST bodies
 app.use(express.json());
