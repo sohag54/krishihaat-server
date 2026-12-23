@@ -14,9 +14,10 @@
 - **Database:** MongoDB Atlas with `mongoose` (`^9.3.1`, replica-set ACID transactions)
 - **Authentication Bridge:** Short-lived (`15m`, `HS256`) JWTs verified via `jsonwebtoken` (`^9.0.3`, `iss: krishihaat-client`, `aud: krishihaat-api`) with authoritative MongoDB `_id` + `email` + `role` + `isVerified` lookup
 - **Payments:** SSLCommerz Sandbox / Live Gateway (server-to-server validation & transaction query verification)
-- **AI (Google Gemini):** `gemini-2.5-flash` via REST API (`modules/ai`), using server-only `GEMINI_API_KEY` and per-user sliding-window rate limiting:
+- **AI (Google Gemini):** Configured via server-only `GEMINI_API_KEY` and `GEMINI_MODEL` (defaults to `gemini-2.5-flash`) via REST API (`modules/ai`) with per-user sliding-window rate limiting. All Gemini calls execute strictly server-side; `GEMINI_API_KEY` must never be exposed to the client:
   - **Harvest Assistant (`POST /api/ai/assistant`):** Buyer-only endpoint grounded in live open in-stock `batches` and active `crops` from MongoDB.
   - **AI Batch Description Writer (`POST /api/ai/batch-description`):** Verified-operator endpoint generating marketplace-ready harvest descriptions from crop, district, and keywords.
+  - **Current Provider Limitation:** The currently configured Google AI Studio / Google Cloud project has free-tier access disabled, so live AI requests may return `503 AI_UPSTREAM_ERROR` until the server is configured with a `GEMINI_API_KEY` from a Google project that has Gemini API access enabled. The frontend UI handles upstream provider errors gracefully.
 - **Testing:** Node.js built-in test runner (`node --test`), `nodemon` (`^3.1.14`, dev)
 
 ## Core MongoDB Collections
@@ -48,7 +49,8 @@ npm run dev
 | `SSLCOMMERZ_STORE_ID` | SSLCommerz store ID |
 | `SSLCOMMERZ_STORE_PASSWD` | SSLCommerz store password |
 | `SSLCOMMERZ_IS_LIVE` | `false` for sandbox, `true` for production |
-| `GEMINI_API_KEY` | Google Gemini API key (server-side only) |
+| `GEMINI_API_KEY` | Google Gemini API key (server-side only; never expose to the client) |
+| `GEMINI_MODEL` | Gemini model ID (optional; defaults to `gemini-2.5-flash`) |
 
 ## Scripts
 
