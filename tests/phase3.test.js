@@ -835,3 +835,156 @@ test("CORS exempts only SSLCommerz POST callback routes and blocks unauthorized 
     await new Promise((resolve) => server.close(resolve));
   }
 });
+
+test("[MOCKED GATEWAY] handlePaymentFailureOrCancel supports flat SSLCommerz responses and preserves strict validation", async () => {
+  const baseOrder = {
+    _id: new mongoose.Types.ObjectId(),
+    batchId: SAMPLE_BATCH._id,
+    tranId: "KH-FLAT-1",
+    totalAmount: 710,
+    status: "pending",
+    paymentStatus: "unpaid",
+    buyerEmail: "buyer@example.com",
+    operatorEmail: "farmer@example.com",
+    cropName: "Himsagar Mango",
+  };
+
+  // 1. Flat response with currency="BDT", empty currency_type="", status="FAILED" (even via /cancel -> stays FAILED)
+  let orderMutated = 0;
+  let storedPayment = null;
+  const flatFailedRedirect = await handlePaymentFailureOrCancel(
+    { tran_id: "KH-FLAT-1", card_type: "BKASH-BKash" },
+    "CANCELLED",
+    {
+      findOrderByTranId: async () => ({ ...baseOrder }),
+      queryGatewayByTranId: async () => ({
+        APIConnect: "DONE",
+        status: "FAILED",
+        tran_id: "KH-FLAT-1",
+        amount: "710.00",
+        currency: "BDT",
+        currency_type: "",
+      }),
+      markOrderFailed: async () => {
+        orderMutated += 1;
+        return { ...baseOrder, status: "failed" };
+      },
+      upsertNonValidPayment: async (_tId, doc) => {
+        storedPayment = doc;
+        return doc;
+      },
+    }
+  );
+  assert.equal(orderMutated, 1);
+  assert.equal(storedPayment.status, "FAILED");
+  assert.equal(storedPayment.currency, "BDT");
+  assert.ok(flatFailedRedirect.includes("/payment/fail"));
+
+  // 2. Flat response with explicit CANCELLED preserves CANCELLED
+  storedPayment = null;
+  const flatCancelRedirect = await handlePaymentFailureOrCancel(
+    { tran_id: "KH-FLAT-1" },
+    "CANCELLED",
+    {
+      findOrderByTranId: async () => ({ ...baseOrder }),
+      queryGatewayByTranId: async () => ({
+        APIConnect: "DONE",
+        status: "CANCELLED",
+        tran_id: "KH-FLAT-1",
+        amount: "710.00",
+        currency: "BDT",
+        currency_type: "",
+      }),
+      markOrderFailed: async () => ({ ...baseOrder, status: "failed" }),
+      upsertNonValidPayment: async (_tId, doc) => {
+        storedPayment = doc;
+        return doc;
+      },
+    }
+  );
+  assert.equal(storedPayment.status, "CANCELLED");
+  assert.ok(flatCancelRedirect.includes("/payment/cancel"));
+
+  // 3 & 4. Missing currency, USD, mismatched tran_id, and mismatched amount -> reject without DB mutation
+  for (const badGateway of [
+    { status: "FAILED", tran_id: "KH-FLAT-1", amount: "710.00", currency: "", currency_type: "" },
+    { status: "FAILED", tran_id: "KH-FLAT-1", amount: "710.00", currency: "USD", currency_type: "" },
+    { status: "FAILED", tran_id: "KH-OTHER", amount: "710.00", currency: "BDT", currency_type: "" },
+    { status: "FAILED", tran_id: "KH-FLAT-1", amount: "999.00", currency: "BDT", currency_type: "" },
+  ]) {
+    let mutated = false;
+    await handlePaymentFailureOrCancel({ tran_id: "KH-FLAT-1" }, "FAILED", {
+      findOrderByTranId: async () => ({ ...baseOrder }),
+      queryGatewayByTranId: async () => badGateway,
+      markOrderFailed: async () => {
+        mutated = true;
+        return null;
+      },
+      upsertNonValidPayment: async () => {
+        mutated = true;
+        return null;
+      },
+    });
+    assert.equal(mutated, false);
+  }
+
+  // 5. Flat VALID / VALIDATED -> never marks failed or overwrites valid payment, redirects to /payment/success
+  for (const validStatus of ["VALID", "VALIDATED"]) {
+    let mutated = false;
+    const redirectUrl = await handlePaymentFailureOrCancel({ tran_id: "KH-FLAT-1" }, "FAILED", {
+      findOrderByTranId: async () => ({ ...baseOrder }),
+      queryGatewayByTranId: async () => ({
+        status: validStatus,
+        tran_id: "KH-FLAT-1",
+        amount: "710.00",
+        currency: "BDT",
+        currency_type: "",
+      }),
+      markOrderFailed: async () => {
+        mutated = true;
+        return null;
+      },
+      upsertNonValidPayment: async () => {
+        mutated = true;
+        return null;
+      },
+    });
+    assert.equal(mutated, false);
+    assert.ok(redirectUrl.includes("/payment/success"));
+  }
+
+  // 6. Existing element array response compatibility
+  let elementStored = null;
+  await handlePaymentFailureOrCancel({ tran_id: "KH-FLAT-1" }, "FAILED", {
+    findOrderByTranId: async () => ({ ...baseOrder }),
+    queryGatewayByTranId: async () => ({
+      element: [{ status: "FAILED", tran_id: "KH-FLAT-1", amount: "710", currency_type: "BDT" }],
+    }),
+    markOrderFailed: async () => ({ ...baseOrder, status: "failed" }),
+    upsertNonValidPayment: async (_tId, doc) => {
+      elementStored = doc;
+      return doc;
+    },
+  });
+  assert.equal(elementStored.status, "FAILED");
+
+  // 7. Duplicate failure callback idempotency (already failed order returns null from conditional markOrderFailed)
+  let upsertedAgain = false;
+  const dupRedirect = await handlePaymentFailureOrCancel({ tran_id: "KH-FLAT-1" }, "FAILED", {
+    findOrderByTranId: async () => ({ ...baseOrder, status: "failed" }),
+    queryGatewayByTranId: async () => ({
+      status: "FAILED",
+      tran_id: "KH-FLAT-1",
+      amount: "710.00",
+      currency: "BDT",
+      currency_type: "",
+    }),
+    markOrderFailed: async () => null,
+    upsertNonValidPayment: async () => {
+      upsertedAgain = true;
+      return null;
+    },
+  });
+  assert.equal(upsertedAgain, false);
+  assert.ok(dupRedirect.includes("/payment/fail"));
+});

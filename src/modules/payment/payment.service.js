@@ -417,14 +417,20 @@ export async function handlePaymentFailureOrCancel(
     gatewayData = null;
   }
 
-  const elements = Array.isArray(gatewayData?.element) ? gatewayData.element : [];
-  const matchingElements = elements.filter(
-    (el) =>
+  const elements = Array.isArray(gatewayData?.element)
+    ? gatewayData.element
+    : gatewayData && typeof gatewayData === "object" && gatewayData.tran_id
+      ? [gatewayData]
+      : [];
+  const matchingElements = elements.filter((el) => {
+    const txCurrency = String(el?.currency_type || el?.currency || "").trim();
+    return (
       el?.tran_id === order.tranId &&
       Number.isFinite(Number(el?.amount)) &&
       Number(el.amount) === order.totalAmount &&
-      el?.currency_type === "BDT"
-  );
+      txCurrency === "BDT"
+    );
+  });
 
   // If gateway reports a VALID transaction, never mark failed/cancelled
   const hasValidGatewayTx = matchingElements.some(
