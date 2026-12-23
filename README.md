@@ -2,14 +2,22 @@
 
 **KrishiHaat** is a full-stack **Farm-to-Home Harvest Pre-Order Platform** for Bangladesh connecting verified farmer cooperatives (**Operators**) directly with city buyers (**Users**). This repository contains the modular **Express.js (ESM) + Mongoose** backend API.
 
-## Tech Stack
+## Live Deployment URLs
 
-- **Runtime & Framework:** Node.js (ESM), Express `^5.2.1`, CORS `^2.8.6`
-- **Database:** MongoDB Atlas with Mongoose `^9.3.1` (replica-set ACID transactions)
-- **Authentication Bridge:** Short-lived (`15m`, `HS256`) JWTs verified via `jsonwebtoken` (`iss: krishihaat-client`, `aud: krishihaat-api`) with authoritative MongoDB `_id` + `email` + `role` + `isVerified` lookup
-- **Payments:** SSLCommerz Sandbox / Live Gateway (server-to-server validation & query verification)
-- **AI:** Google Gemini (`gemini-2.5-flash` via REST API) with per-user sliding-window rate limiting
-- **Testing:** Node.js built-in test runner (`node --test`)
+- **Backend API (Render):** https://krishihaat-server-o10h.onrender.com/
+- **Health Check:** https://krishihaat-server-o10h.onrender.com/api/health
+- **Frontend App (Vercel):** https://krishihaat-client-ruby.vercel.app/
+
+## Tech Stack & Packages
+
+- **Runtime & Framework:** Node.js (ESM), `express` (`^5.2.1`), `cors` (`^2.8.6`), `dotenv` (`^17.3.1`)
+- **Database:** MongoDB Atlas with `mongoose` (`^9.3.1`, replica-set ACID transactions)
+- **Authentication Bridge:** Short-lived (`15m`, `HS256`) JWTs verified via `jsonwebtoken` (`^9.0.3`, `iss: krishihaat-client`, `aud: krishihaat-api`) with authoritative MongoDB `_id` + `email` + `role` + `isVerified` lookup
+- **Payments:** SSLCommerz Sandbox / Live Gateway (server-to-server validation & transaction query verification)
+- **AI (Google Gemini):** `gemini-2.5-flash` via REST API (`modules/ai`), using server-only `GEMINI_API_KEY` and per-user sliding-window rate limiting:
+  - **Harvest Assistant (`POST /api/ai/assistant`):** Buyer-only endpoint grounded in live open in-stock `batches` and active `crops` from MongoDB.
+  - **AI Batch Description Writer (`POST /api/ai/batch-description`):** Verified-operator endpoint generating marketplace-ready harvest descriptions from crop, district, and keywords.
+- **Testing:** Node.js built-in test runner (`node --test`), `nodemon` (`^3.1.14`, dev)
 
 ## Core MongoDB Collections
 
@@ -53,10 +61,11 @@ npm run dev
 
 Run `npm run seed` with `MONGODB_URI` configured (optionally set `SEED_DEFAULT_PASSWORD` in `.env` to also provision BetterAuth credential logins for demo accounts; never commit real passwords). Re-running `npm run seed` is idempotent and will not duplicate records or overwrite existing user accounts:
 
-- **Admin:** `admin@krishihaat.demo` (or `SEED_ADMIN_EMAIL`)
-- **Verified Operators:** `operator1@krishihaat.demo`, `operator2@krishihaat.demo`
-- **Pending Operator:** `operator.pending@krishihaat.demo` (`isVerified: false`)
-- **Buyers:** `buyer@krishihaat.demo`, `buyer2@krishihaat.demo`
+- **Admin:** `admin@krishihaat.demo` (or `SEED_ADMIN_EMAIL`) — `role: "admin"`, `isVerified: true`
+- **Verified Operators:** `operator1@krishihaat.demo`, `operator2@krishihaat.demo` — `role: "operator"`, `isVerified: true`
+- **Pending Operator:** `operator.pending@krishihaat.demo` — `role: "operator"`, `isVerified: false`
+- **Buyers:** `buyer@krishihaat.demo`, `buyer2@krishihaat.demo` — `role: "user"`
+- **Evaluation Password:** Configured privately via `SEED_DEFAULT_PASSWORD` at seed time and provided separately to the evaluator in the assignment submission form (never committed to Git).
 
 ## API Overview
 
