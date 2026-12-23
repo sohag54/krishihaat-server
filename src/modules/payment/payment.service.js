@@ -38,6 +38,60 @@ function getSslCredentials() {
   return { storeId, storePasswd };
 }
 
+const DISTRICT_POSTCODES = {
+  dhaka: "1000",
+  chattogram: "4000",
+  rajshahi: "6000",
+  khulna: "9000",
+  sylhet: "3100",
+  barishal: "8200",
+  rangpur: "5400",
+  mymensingh: "2200",
+  cumilla: "3500",
+  bogura: "5800",
+  dinajpur: "5200",
+  jashore: "7400",
+  chandpur: "3600",
+  naogaon: "6500",
+  satkhira: "9400",
+};
+
+export function resolveBangladeshPostcode(order) {
+  const explicit =
+    typeof order?.deliveryPostcode === "string" ? order.deliveryPostcode.trim() : "";
+  if (/^\d{4}$/.test(explicit)) {
+    return explicit;
+  }
+
+  const address = typeof order?.deliveryAddress === "string" ? order.deliveryAddress : "";
+  const embedded = address.match(/\b(\d{4})\b/);
+  if (embedded) {
+    return embedded[1];
+  }
+
+  const districtKey = String(order?.deliveryDistrict || "").toLowerCase().trim();
+  return DISTRICT_POSTCODES[districtKey] || "1000";
+}
+
+function assertRequiredOrderShipping(order) {
+  const required = [
+    ["buyerName", order?.buyerName],
+    ["buyerEmail", order?.buyerEmail],
+    ["buyerPhone", order?.buyerPhone],
+    ["deliveryAddress", order?.deliveryAddress],
+    ["deliveryDistrict", order?.deliveryDistrict],
+  ];
+  for (const [field, val] of required) {
+    if (typeof val !== "string" || !val.trim()) {
+      throw createHttpError(
+        400,
+        `${field} is required for payment initialization.`,
+        "VALIDATION_ERROR"
+      );
+    }
+  }
+}
+
 /**
  * Initiates a payment session with SSLCommerz and returns GatewayPageURL.
  */
@@ -45,12 +99,14 @@ export async function initSslCommerzPayment(
   order,
   { fetchImpl = fetch } = {}
 ) {
+  assertRequiredOrderShipping(order);
   const { storeId, storePasswd } = getSslCredentials();
   const { initUrl } = getSslCommerzUrls();
   const serverUrl = (process.env.SERVER_URL?.trim() || "http://localhost:5000").replace(
     /\/$/,
     ""
   );
+  const postcode = resolveBangladeshPostcode(order);
 
   const formBody = new URLSearchParams({
     store_id: storeId,
@@ -65,15 +121,17 @@ export async function initSslCommerzPayment(
     product_name: order.batchTitle,
     product_category: order.cropName,
     product_profile: "physical-goods",
-    cus_name: order.buyerName,
-    cus_email: order.buyerEmail,
-    cus_add1: order.deliveryAddress,
-    cus_city: order.deliveryDistrict,
+    cus_name: order.buyerName.trim(),
+    cus_email: order.buyerEmail.trim(),
+    cus_add1: order.deliveryAddress.trim(),
+    cus_city: order.deliveryDistrict.trim(),
+    cus_postcode: postcode,
     cus_country: "Bangladesh",
-    cus_phone: order.buyerPhone,
-    ship_name: order.buyerName,
-    ship_add1: order.deliveryAddress,
-    ship_city: order.deliveryDistrict,
+    cus_phone: order.buyerPhone.trim(),
+    ship_name: order.buyerName.trim(),
+    ship_add1: order.deliveryAddress.trim(),
+    ship_city: order.deliveryDistrict.trim(),
+    ship_postcode: postcode,
     ship_country: "Bangladesh",
   });
 

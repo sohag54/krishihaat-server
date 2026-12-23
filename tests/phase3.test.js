@@ -5,6 +5,8 @@ import { createPreOrder, calculateOrderTotal } from "../src/modules/order/order.
 import {
   handlePaymentFailureOrCancel,
   handlePaymentSuccess,
+  initSslCommerzPayment,
+  resolveBangladeshPostcode,
 } from "../src/modules/payment/payment.service.js";
 
 const SAMPLE_BATCH = {
@@ -699,4 +701,80 @@ test("[MOCKED GATEWAY] Regression: authoritative gateway status, strict BDT curr
     },
   });
   assert.ok(validProtected.includes("/payment/fail"));
+});
+
+test("[MOCKED GATEWAY] initSslCommerzPayment includes ship_postcode, cus_postcode, and validates required shipping fields", async () => {
+  assert.equal(
+    resolveBangladeshPostcode({ deliveryAddress: "Dhanmondi, Dhaka 1209", deliveryDistrict: "Dhaka" }),
+    "1209"
+  );
+  assert.equal(
+    resolveBangladeshPostcode({ deliveryAddress: "Charghat", deliveryDistrict: "Rajshahi" }),
+    "6000"
+  );
+
+  // Rejects missing deliveryAddress before calling SSLCommerz
+  await assert.rejects(
+    () =>
+      initSslCommerzPayment({
+        tranId: "KH-SHIP-ERR",
+        totalAmount: 500,
+        batchTitle: "Mango",
+        cropName: "Mango",
+        buyerName: "Buyer",
+        buyerEmail: "buyer@example.com",
+        buyerPhone: "01700000000",
+        deliveryAddress: "   ",
+        deliveryDistrict: "Dhaka",
+      }),
+    (err) => err.statusCode === 400 && err.code === "VALIDATION_ERROR"
+  );
+
+  const prevId = process.env.SSLCOMMERZ_STORE_ID;
+  const prevPass = process.env.SSLCOMMERZ_STORE_PASSWD;
+  process.env.SSLCOMMERZ_STORE_ID = "test_store";
+  process.env.SSLCOMMERZ_STORE_PASSWD = "test_pass";
+
+  try {
+    let capturedBody = "";
+    const url = await initSslCommerzPayment(
+      {
+        tranId: "KH-SHIP-OK",
+        totalAmount: 680,
+        batchTitle: "Rajshahi Himsagar Mango",
+        cropName: "Himsagar Mango",
+        buyerName: "Nadia Rahman",
+        buyerEmail: "buyer@krishihaat.demo",
+        buyerPhone: "01700000005",
+        deliveryAddress: "Dhanmondi 27, Dhaka 1209",
+        deliveryDistrict: "Dhaka",
+      },
+      {
+        fetchImpl: async (_endpoint, opts) => {
+          capturedBody = opts.body;
+          return {
+            ok: true,
+            json: async () => ({
+              status: "SUCCESS",
+              GatewayPageURL: "https://sandbox.sslcommerz.com/EasyCheckOut/test123",
+            }),
+          };
+        },
+      }
+    );
+
+    const params = new URLSearchParams(capturedBody);
+    assert.equal(params.get("ship_name"), "Nadia Rahman");
+    assert.equal(params.get("ship_add1"), "Dhanmondi 27, Dhaka 1209");
+    assert.equal(params.get("ship_city"), "Dhaka");
+    assert.equal(params.get("ship_postcode"), "1209");
+    assert.equal(params.get("ship_country"), "Bangladesh");
+    assert.equal(params.get("cus_postcode"), "1209");
+    assert.equal(url, "https://sandbox.sslcommerz.com/EasyCheckOut/test123");
+  } finally {
+    if (prevId === undefined) delete process.env.SSLCOMMERZ_STORE_ID;
+    else process.env.SSLCOMMERZ_STORE_ID = prevId;
+    if (prevPass === undefined) delete process.env.SSLCOMMERZ_STORE_PASSWD;
+    else process.env.SSLCOMMERZ_STORE_PASSWD = prevPass;
+  }
 });
